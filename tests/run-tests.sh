@@ -381,5 +381,19 @@ fi
 node tail -n 1 /opt/zeek/logs/zeek_health.log > "${OUT}/health.json"
 log "health line: $(cat "${OUT}/health.json")"
 
+# On failure, show what Zeek wrote and what the agent reported, so a
+# failure in CI can be traced to the stage that lost the record.
+diagnose() {
+    log "diagnostics: notices Zeek wrote, by type"
+    node sh -c 'grep -ho "\"note\":\"[^\"]*\"" /opt/zeek/logs/current/notice.log | sort | uniq -c' >&2 || true
+    log "diagnostics: dhcp.log"
+    node sh -c 'tail -n 5 /opt/zeek/logs/current/dhcp.log 2>/dev/null || echo "(no dhcp.log)"' >&2 || true
+    log "diagnostics: Zeek reporter.log"
+    node sh -c 'tail -n 10 /opt/zeek/logs/current/reporter.log 2>/dev/null' >&2 || true
+    log "diagnostics: agent warnings and errors"
+    node sh -c 'grep -E "WARNING|ERROR|queue is full" /var/ossec/logs/ossec.log | tail -n 15' >&2 || true
+}
+(( fail == 0 )) || diagnose
+
 if (( fail == 0 )); then log "all checks passed on ${IMAGE} ($(node uname -m))"; else log "some checks FAILED; results are in ${OUT}"; fi
 exit "${fail}"
