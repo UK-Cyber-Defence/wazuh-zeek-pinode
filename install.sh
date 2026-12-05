@@ -18,6 +18,12 @@
 #    --firewall CIDR        also enable UFW: deny all inbound except SSH from CIDR
 #                           (the management network); nothing else is opened
 #    --watchdog             enable the Pi's hardware watchdog, so a hung Pi reboots
+#    --ics-bundle FILE      with ZEEK_ICS=yes, install the ICS parsers from this
+#                           bundle instead of downloading the pinned one (for a
+#                           sensor with no internet access, or a Zeek version
+#                           that has no pinned bundle yet)
+#    --ics-sha256 HEX       the SHA-256 of an --ics-bundle that is not pinned in
+#                           lib/ics-bundles.conf: you vouch for the file
 #    --no-start             install and configure, but do not start anything
 #    -h, --help             show this help
 #
@@ -36,8 +42,13 @@
 #    4. installs Zeek and zeekctl for the series, and the Wazuh agent at the
 #       pinned version, held so unattended upgrades cannot move it
 #    5. creates the zeek user and installs the sensor scripts and units
-#    6. validates the configuration, writes the Zeek and agent configuration
-#    7. starts Zeek, then the agent, and enables the health and intel timers
+#    6. with ZEEK_ICS=yes, installs the ICS protocol parsers from the bundle
+#       built for this Zeek version, operating system and architecture and
+#       pinned by SHA-256 in lib/ics-bundles.conf (nothing is compiled on the
+#       Pi), and holds Zeek at that version; if no bundle fits, the sensor
+#       is installed without the parsers and says so
+#    7. validates the configuration, writes the Zeek and agent configuration
+#    8. starts Zeek, then the agent, and enables the health and intel timers
 # =============================================================================
 
 set -Eeuo pipefail
@@ -63,6 +74,8 @@ ZEEK_SERIES="9.0"
 WAZUH_VERSION="4.14.11-1"
 FIREWALL_CIDR=""
 WATCHDOG=0
+ICS_BUNDLE=""
+ICS_SHA256=""
 START=1
 ZEEK_REPO=""
 CAPTURE_IFACES=()
@@ -72,7 +85,7 @@ log() { printf '%s [install] %s\n' "$(ts)" "$*" | tee -a "${LOG_FILE}" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 trap 'die "failed at line ${LINENO}"' ERR
 
-usage() { sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while (( $# )); do
     case "$1" in
@@ -81,6 +94,8 @@ while (( $# )); do
         --wazuh-version) WAZUH_VERSION="${2:?}"; shift ;;
         --firewall)      FIREWALL_CIDR="${2:?}"; shift ;;
         --watchdog)      WATCHDOG=1 ;;
+        --ics-bundle)    ICS_BUNDLE="${2:?}"; shift ;;
+        --ics-sha256)    ICS_SHA256="${2:?}"; shift ;;
         --no-start)      START=0 ;;
         -h|--help)       usage 0 ;;
         *)               printf 'Unknown option: %s\n' "$1" >&2; usage 2 ;;
@@ -89,8 +104,15 @@ while (( $# )); do
 done
 
 [[ "${ZEEK_SERIES}" =~ ^[0-9]+\.[0-9]+$ ]] || die "--zeek-series must look like 9.0"
+readonly ZEEK_PACKAGES=("zeek-${ZEEK_SERIES}-core" "zeekctl-${ZEEK_SERIES}")
 [[ "${WAZUH_VERSION}" =~ ^4\.[0-9]+\.[0-9]+-[0-9]+$ ]] || die "--wazuh-version must look like 4.14.11-1"
 [[ -z "${FIREWALL_CIDR}" || "${FIREWALL_CIDR}" =~ ^[0-9a-fA-F.:]+/[0-9]{1,3}$ ]] || die "--firewall needs a CIDR, for example 192.168.1.0/24"
+if [[ -n "${ICS_BUNDLE}" ]]; then
+    [[ -f "${ICS_BUNDLE}" ]] || die "--ics-bundle: no such file ${ICS_BUNDLE}"
+    ICS_BUNDLE="$(readlink -f -- "${ICS_BUNDLE}")"
+fi
+[[ -z "${ICS_SHA256}" || ( -n "${ICS_BUNDLE}" && "${ICS_SHA256}" =~ ^[0-9a-fA-F]{64}$ ) ]] ||
+    die "--ics-sha256 takes 64 hexadecimal characters and needs --ics-bundle"
 
 # ---------------------------------------------------------------- checks --
 preflight() {
@@ -162,6 +184,13 @@ ensure_config() {
     line="$(grep -E '^ZEEK_INTERFACES=' "${CONFIG_FILE}" | tail -n 1 | cut -d= -f2- | tr -d "\"' ")"
     [[ -n "${line}" ]] || die "ZEEK_INTERFACES is not set in ${CONFIG_FILE}"
     IFS=',' read -r -a CAPTURE_IFACES <<< "${line}"
+}
+
+# ZEEK_ICS as the configuration file sets it ("no" when it does not).
+ics_wanted() {
+    local v
+    v="$(grep -E '^ZEEK_ICS=' "${CONFIG_FILE}" | tail -n 1 | cut -d= -f2- | tr -d "\"' ")"
+    [[ "${v}" == yes ]]
 }
 
 # ------------------------------------------------------ capture interface --
@@ -254,6 +283,31 @@ install_base_packages() {
     apt-get install -y -q --no-install-recommends ca-certificates curl gpg ethtool iproute2 procps python3 logrotate util-linux
 }
 
+# The ICS parsers are built for one Zeek version, and Zeek does not start
+# with parsers built for another. A sensor that has them therefore keeps its
+# Zeek until the repository pins a bundle for the newer version (or one is
+# given with --ics-bundle): true when Zeek must stay as it is.
+keep_zeek_for_ics() {
+    local have candidate
+    [[ -s "${NODE_PREFIX}/ics-installed" && -z "${ICS_BUNDLE}" ]] || return 1
+    ics_wanted || return 1
+    have="$(dpkg-query -W -f '${Version}' "${ZEEK_PACKAGES[0]}" 2>/dev/null || true)"
+    candidate="$(apt-cache policy "${ZEEK_PACKAGES[0]}" | awk '$1 == "Candidate:" {print $2}')"
+    [[ -n "${have}" && -n "${candidate}" && "${candidate}" != "(none)" ]] || return 1
+    # Compare Zeek versions, not package revisions: 9.0.2-0 and 9.0.2-1 are both Zeek 9.0.2.
+    have="${have#*:}"; have="${have%%-*}"
+    candidate="${candidate#*:}"; candidate="${candidate%%-*}"
+    [[ "${candidate}" != "${have}" ]] || return 1
+    [[ "${candidate}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || return 1
+    if "${SRC_DIR}/bin/zeek-pinode-ics-install" --has-bundle "${candidate}" 2>/dev/null; then
+        log "Zeek ${candidate} is available and an ICS parser bundle is pinned for it: upgrading from ${have}"
+        return 1
+    fi
+    log "WARNING: Zeek ${candidate} is available, but no ICS parser bundle is pinned for it yet: keeping Zeek ${have}."
+    log "WARNING: update this repository when the bundle is published and run install.sh again, or give one with --ics-bundle"
+    return 0
+}
+
 install_packages() {
     log "adding the Zeek and Wazuh repositories (keys checked against pinned fingerprints)"
     fetch_key "${ZEEK_REPO}/Release.key" "${ZEEK_KEY_FINGERPRINT}" /usr/share/keyrings/zeek.gpg
@@ -273,11 +327,17 @@ EOF
     apt-get update -q
 
     log "installing Zeek ${ZEEK_SERIES} and the Wazuh agent ${WAZUH_VERSION}"
+    local zeek_packages=("${ZEEK_PACKAGES[@]}")
+    if keep_zeek_for_ics; then
+        zeek_packages=()
+    else
+        apt-mark unhold "${ZEEK_PACKAGES[@]}" >/dev/null 2>&1 || true
+    fi
     apt-mark unhold wazuh-agent >/dev/null 2>&1 || true
     # The agent package must not configure itself from the environment.
     env -u WAZUH_MANAGER -u WAZUH_REGISTRATION_SERVER -u WAZUH_REGISTRATION_PASSWORD \
         apt-get install -y -q --no-install-recommends \
-            "zeek-${ZEEK_SERIES}-core" "zeekctl-${ZEEK_SERIES}" "wazuh-agent=${WAZUH_VERSION}"
+            "${zeek_packages[@]}" "wazuh-agent=${WAZUH_VERSION}"
     apt-mark hold wazuh-agent >/dev/null
     "${ZEEK_PREFIX}/bin/zeek" --version | tee -a "${LOG_FILE}" >&2
 }
@@ -292,7 +352,8 @@ install_files() {
 
     install -d -m 0755 -o root -g root "${NODE_PREFIX}" "${NODE_PREFIX}/bin" "${NODE_PREFIX}/lib"
     install -m 0755 -o root -g root "${SRC_DIR}"/bin/zeek-pinode-* "${SRC_DIR}"/bin/wazuh-agent-configure "${NODE_PREFIX}/bin/"
-    install -m 0644 -o root -g root "${SRC_DIR}/lib/common.sh" "${SRC_DIR}/lib/intel-lists.conf" "${NODE_PREFIX}/lib/"
+    install -m 0644 -o root -g root "${SRC_DIR}/lib/common.sh" "${SRC_DIR}/lib/intel-lists.conf" \
+        "${SRC_DIR}/lib/ics-packages.conf" "${SRC_DIR}/lib/ics-bundles.conf" "${NODE_PREFIX}/lib/"
 
     install -d -m 0755 -o root -g root "${ZEEK_PREFIX}/share/zeek/site/ukcd"
     install -m 0644 -o root -g root "${SRC_DIR}"/zeek/site/ukcd/*.zeek "${SRC_DIR}"/zeek/site/ukcd/*.sig \
@@ -312,6 +373,54 @@ install_files() {
     install -m 0644 "${SRC_DIR}/systemd/wazuh-agent-zeek-pinode.conf" /etc/systemd/system/wazuh-agent.service.d/zeek-pinode.conf
     install -m 0644 "${SRC_DIR}/systemd/zeek-pinode.logrotate" /etc/logrotate.d/zeek-pinode
     systemctl daemon-reload
+}
+
+# --------------------------------------------------------- ICS parsers --
+# With ZEEK_ICS=yes, install the bundle of parsers built for this Zeek and
+# hold Zeek at that version, so that an unattended upgrade cannot replace
+# it with one the parsers were not built for. A sensor for which no bundle
+# fits is still installed: it runs Zeek's own Modbus, DNP3 and MQTT
+# analysers, and its health record says the parsers are missing.
+install_ics() {
+    local ics_install="${NODE_PREFIX}/bin/zeek-pinode-ics-install" args=() rc=0
+    if ! ics_wanted; then
+        if [[ -e "${NODE_PREFIX}/ics-installed" || -e "${ZEEK_PREFIX}/lib/zeek/plugins/packages" ]]; then
+            "${ics_install}" --remove 2>&1 | tee -a "${LOG_FILE}" >&2
+            apt-mark unhold "${ZEEK_PACKAGES[@]}" >/dev/null 2>&1 || true
+            log "ZEEK_ICS is not yes: removed the ICS parsers; Zeek is no longer held at its version"
+        fi
+        return 0
+    fi
+
+    # Parsers left from a Zeek that has just been upgraded cannot be used and
+    # would stop the new Zeek starting: remove them before anything else.
+    "${ics_install}" --check >/dev/null 2>&1 || rc=$?
+    if (( rc != 0 && rc != 3 )) && [[ -e "${NODE_PREFIX}/ics-installed" || -e "${ZEEK_PREFIX}/lib/zeek/plugins/packages" ]]; then
+        "${ics_install}" --remove 2>&1 | tee -a "${LOG_FILE}" >&2
+    fi
+    rc=0
+
+    [[ -n "${ICS_BUNDLE}" ]] && args+=(--bundle "${ICS_BUNDLE}")
+    [[ -n "${ICS_SHA256}" ]] && args+=(--sha256 "${ICS_SHA256,,}")
+    log "ZEEK_ICS=yes: installing the ICS parsers${ICS_BUNDLE:+ from ${ICS_BUNDLE}}"
+    "${ics_install}" "${args[@]}" 2>&1 | tee -a "${LOG_FILE}" >&2 || rc=$?
+    if (( rc != 0 )); then
+        # What was installed before is still there. Keep it if this Zeek can
+        # load it (exit 0, or 3: other commits than pinned); remove it if not.
+        rc=0
+        "${ics_install}" --check >/dev/null 2>&1 || rc=$?
+        if (( rc == 3 )); then
+            log "WARNING: the ICS parsers could not be brought up to date (above); the ones already installed stay in use"
+        else
+            "${ics_install}" --remove >/dev/null 2>&1 || true
+            apt-mark unhold "${ZEEK_PACKAGES[@]}" >/dev/null 2>&1 || true
+            log "WARNING: the ICS parsers are NOT installed (above). The sensor will run with Zeek's own Modbus, DNP3"
+            log "WARNING: and MQTT analysers only, and its health record will say so. Run ${ics_install} to try again."
+            return 0
+        fi
+    fi
+    apt-mark hold "${ZEEK_PACKAGES[@]}" >/dev/null
+    log "Zeek is held at $(dpkg-query -W -f '${Version}' "${ZEEK_PACKAGES[0]}"), the version the ICS parsers were built for"
 }
 
 # ------------------------------------------------------------ watchdog --
@@ -401,6 +510,7 @@ main() {
     ensure_time_sync
     install_packages
     install_files
+    install_ics
     configure_watchdog
     configure_firewall
     configure

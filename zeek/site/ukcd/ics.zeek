@@ -36,8 +36,6 @@
 ##! diagnostics their sub-function. When ZEEK_ICS=yes the CISA ICSNPP
 ##! parsers are loaded before this script and the handlers for them below
 ##! come into force; DNP3 records then carry control details too.
-##! The Pi node does not yet build the ICSNPP parsers, so their handlers
-##! stay inactive there.
 ##!
 ##! A record is written once per ics_repeat_interval for each combination of
 ##! requester, target, protocol, operation, unit and status; the number of

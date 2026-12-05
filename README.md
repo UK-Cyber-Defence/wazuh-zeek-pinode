@@ -202,8 +202,9 @@ The installer:
 3. adds the Zeek and Wazuh package repositories, each trusted only through a signing key whose fingerprint is fixed in the script, and allows only the Wazuh agent to come from the Wazuh repository;
 4. installs Zeek 9.0 and the Wazuh agent 4.14.11 (held at that version so automatic updates cannot make it newer than the managers);
 5. creates the `zeek` user, installs the sensor's scripts in `/opt/zeek-pinode` and its systemd services;
-6. checks the configuration, writes the Zeek and agent configuration, and starts Zeek and then the agent;
-7. reports whether the agent has connected to the managers, Zeek's status and the first health result.
+6. with `ZEEK_ICS=yes`, downloads the bundle of ICS protocol parsers built for the installed Zeek, checks it against the SHA-256 fixed in this repository, installs it and holds Zeek at that version (see [the ICS protocol parsers](#the-ics-protocol-parsers));
+7. checks the configuration, writes the Zeek and agent configuration, and starts Zeek and then the agent;
+8. reports whether the agent has connected to the managers, Zeek's status and the first health result.
 
 Every step is logged to `/var/log/zeek-pinode-install.log`. If `eth0` still had an address from before, the installer says so: restart the Pi to release it.
 
@@ -273,6 +274,7 @@ The sensor looks after itself. Every five minutes a timer archives and expires Z
 | Refresh the intelligence now | `sudo systemctl start zeek-intel-sync` |
 | Apply a configuration change | `sudo systemctl restart zeek wazuh-agent` |
 | Check the agent configuration only | `sudo /opt/zeek-pinode/bin/wazuh-agent-configure --check` |
+| Are the ICS parsers installed for this Zeek? | `/opt/zeek-pinode/bin/zeek-pinode-ics-install --check` |
 | Stop the sensor | `sudo systemctl stop wazuh-agent zeek` |
 
 **Updating the sensor.** Pull the repository and run the installer again. It never overwrites the configuration or the password:
@@ -286,6 +288,8 @@ cd ~/wazuh-zeek-pinode && git pull && sudo ./install.sh
 ```bash
 sudo apt update && sudo apt full-upgrade -y && sudo systemctl restart zeek
 ```
+
+A sensor with `ZEEK_ICS=yes` is the exception: its Zeek packages are held, so the normal updates leave Zeek alone, because the ICS parsers are built for one Zeek version and Zeek does not start with parsers built for another. Zeek moves forward on such a sensor when the sensor itself is updated (`git pull && sudo ./install.sh`) and this repository pins a bundle of parsers for the newer Zeek; until it does, the installer says that it is keeping the current Zeek. The rest of the operating system updates as usual.
 
 **Upgrading the Wazuh agent.** The agent is held at the version the managers run, because an agent must never be newer than its manager. Once the managers have been upgraded:
 
@@ -311,6 +315,7 @@ All settings live in `/etc/zeek-pinode/zeek-pinode.conf` as `KEY=value` lines. T
 | `ZEEK_NIC_TUNING` | `yes` | Turn off the capture port's offloads and enable promiscuous mode at start-up. |
 | `ZEEK_SHIP_REJECTED` | `no` | Also send every refused connection attempt to Wazuh, for the Wazuh blog rules 132703 and 132704. The sensor's own scan detection reports scans either way. |
 | `ZEEK_SCAN_IGNORE` | | Sources never reported as scanners, such as an authorised vulnerability scanner. |
+| `ZEEK_ICS` | `no` | `yes` adds the CISA ICSNPP parsers for further industrial protocols, installed from a checksummed bundle and never compiled on the Pi (see [the ICS protocol parsers](#the-ics-protocol-parsers)). Run `install.sh` again after changing it. |
 | `ZEEK_ICS_REPEAT_MINUTES` | `10` | An identical industrial operation is reported once and then at most once in this many minutes, with a count of the repeats. |
 | `ZEEK_ALLOWED_SERVICE_DOMAINS` | | Domains of remote access tools, tunnelling services and file-sharing sites the client uses legitimately (for example `teamviewer.com`). They are never reported. |
 | `ZEEK_DHCP_SERVERS` | | The network's DHCP servers. When set, any other host answering DHCP requests is reported as a rogue DHCP server. |
@@ -362,9 +367,30 @@ The alerts themselves come from the ruleset's rules 132700 to 132733, 150000 to 
 
 A Pi on a plant or building-management switch is often the only view of controllers, RTUs and building systems, which rarely run an agent. The sensor turns Zeek's own Modbus, DNP3 and MQTT analysis into one record per operation in `ics_wazuh.log`, with the same fields for every protocol: `ics_protocol`, `ics_category`, `ics_operation`, `ics_detail` (register addresses and values, the diagnostics sub-function, the DNP3 output and command, the MQTT client; never a password), `ics_unit`, `ics_status`, `ics_src` (the host that issued the operation), `ics_dst`, `ics_direction` and `ics_repeats`.
 
-It reports writes to coils and registers, DNP3 output commands, stops, restarts and forced listen-only mode, program, UMAS, firmware and file transfers, configuration and clock changes, refused MQTT sign-ins, device identification, diagnostics, protocol errors, and outstations reporting a restart or trouble. Reads inside the monitored networks are the plant's polling and are never sent. An identical operation (the same hosts, protocol, operation, unit and result) is sent at most once every `ZEEK_ICS_REPEAT_MINUTES`, and the next record says how many were held back, so a register written every second reaches Wazuh every ten minutes, not every second; refused sign-ins repeat every ten seconds instead, so password guessing still arrives as a series. The script is the server node's `ics.zeek`, so both produce the same records; the server node can also load the CISA ICSNPP parsers for S7comm, EtherNet/IP, BACnet, OPC UA and other protocols, which the Pi node does not yet build.
+It reports writes to coils and registers, DNP3 output commands, stops, restarts and forced listen-only mode, program, UMAS, firmware and file transfers, configuration and clock changes, refused MQTT sign-ins, device identification, diagnostics, protocol errors, and outstations reporting a restart or trouble. Reads inside the monitored networks are the plant's polling and are never sent. An identical operation (the same hosts, protocol, operation, unit and result) is sent at most once every `ZEEK_ICS_REPEAT_MINUTES`, and the next record says how many were held back, so a register written every second reaches Wazuh every ten minutes, not every second; refused sign-ins repeat every ten seconds instead, so password guessing still arrives as a series. The script is the server node's `ics.zeek`, so both produce the same records.
 
 The rules grade each operation by direction and by who issued it. Anything from the internet is level 12. Inside the network the managers' lists decide: `zeek-ics-masters` holds the SCADA servers and HMIs whose routine writes are counted but not stored, and `zeek-ics-engineering` the engineering workstations whose program and state changes are recorded at levels 3 to 7. A stop, restart or program download from a host on neither list is level 12. Until both lists are filled in, every write, command and change is treated as coming from an unapproved host.
+
+### The ICS protocol parsers
+
+Zeek itself understands Modbus, DNP3 and MQTT. With `ZEEK_ICS=yes` the sensor also loads the [CISA ICSNPP](https://github.com/cisagov/ICSNPP) parsers, the same fourteen at the same commits as the server node (`lib/ics-packages.conf`): BACnet, EtherNet/IP and CIP, S7comm and S7comm-plus, OPC UA, PROFINET IO, GE SRTP, Omron FINS, ROC Plus, HART-IP, BSAP, GENISYS and C37.118 synchrophasors, with further detail for Modbus and DNP3. Their operations arrive in `ics_wazuh.log` in the same form as the others, so the same rules apply to them. Leave it at `no` on a network with no such equipment: each parser costs a little memory and processor time.
+
+Building the parsers needs a compiler, the Zeek development packages and the better part of an hour, none of which belongs on a sensor, so the Pi never compiles them. This repository's `ics-bundles` workflow builds them on GitHub's runners into one bundle for each Zeek version, operating system (Ubuntu 26.04, and Debian 13 for Raspberry Pi OS) and architecture, installs each bundle on a test sensor, replays the test capture through it, and only then keeps it. `lib/ics-bundles.conf` lists the bundles a sensor may use, each with its URL and SHA-256. `install.sh` downloads the bundle that fits the sensor and hands it to `zeek-pinode-ics-install`, which installs it only if the SHA-256 is the listed one, the bundle states the sensor's own Zeek version, operating system and architecture, it holds exactly the parsers in `lib/ics-packages.conf`, and every file in it belongs in one of Zeek's two parser directories. It then checks that Zeek loads the parsers, and puts back what was there before if Zeek does not.
+
+Because parsers built for one Zeek version stop another version starting, the installer holds the Zeek packages at the bundle's version (`apt-mark showhold` lists them), and the sensor checks before every start of Zeek that the parsers match the Zeek that is installed, removing them if they do not, so that a mismatch costs the extra protocols and never the sensor. If no bundle is listed for the sensor's Zeek, as can happen for a few days after a Zeek release, or the download fails, the sensor is installed and runs with Zeek's own three analysers; the installer says so, and the health record carries `"ics_parsers":"missing"` and is `degraded` until the parsers are installed:
+
+```bash
+cd ~/wazuh-zeek-pinode && git pull && sudo ./install.sh    # picks up a newly listed bundle
+```
+
+On a sensor with no route to github.com, download the bundle for its Zeek version, operating system and architecture from this repository's [releases](https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode/releases) on another machine, copy it to the Pi and give it to the installer. A listed bundle needs nothing more; for one that is not listed, state its SHA-256 yourself, which is your statement that you trust the file:
+
+```bash
+sudo ./install.sh --ics-bundle /path/to/zeek-pinode-ics_9.0.2_debian-13_arm64.tar.gz
+sudo ./install.sh --ics-bundle /path/to/bundle.tar.gz --ics-sha256 <64 hexadecimal characters>
+```
+
+Setting `ZEEK_ICS=no` and running `install.sh` again removes the parsers and the hold on Zeek.
 
 ### First sightings
 
@@ -395,10 +421,10 @@ The health check writes one line to `/opt/zeek/logs/zeek_health.log` every five 
 | State | When | Wazuh rule |
 |---|---|---|
 | `ok` | Zeek running, the log disk below 90% full, the CPU below `PI_TEMP_WARN_C`, no current under-voltage or throttling, and the clock synchronised | none (not stored) |
-| `degraded` | Any of: the log disk 90% full; the CPU at or above `PI_TEMP_WARN_C`; under-voltage or throttling now; the clock not synchronised | 150118 (level 7) |
+| `degraded` | Any of: the log disk 90% full; the CPU at or above `PI_TEMP_WARN_C`; under-voltage or throttling now; the clock not synchronised; `ZEEK_ICS=yes` but the ICS parsers missing or not the set this release expects | 150118 (level 7) |
 | `down` | A Zeek process is not running. Zeek is restarted automatically | 150119 (level 10) |
 
-The message says which condition applies. Under-voltage means the power supply is too weak or its cable too thin: use the official supply. A high temperature means the Pi needs better cooling or more air around it. An unsynchronised clock matters because a Pi without a battery clock starts with the wrong time after a power cut, and every record would carry it; check that the Pi can reach a time server (port 123/udp). The `throttled` field records the firmware's flags, including events since boot (for example `0x50000` means under-voltage and throttling have happened since the last restart but are not happening now).
+The message says which condition applies, and the `ics_parsers` field is `off`, `on`, `outdated` or `missing`. Under-voltage means the power supply is too weak or its cable too thin: use the official supply. A high temperature means the Pi needs better cooling or more air around it. An unsynchronised clock matters because a Pi without a battery clock starts with the wrong time after a power cut, and every record would carry it; check that the Pi can reach a time server (port 123/udp). The `throttled` field records the firmware's flags, including events since boot (for example `0x50000` means under-voltage and throttling have happened since the last restart but are not happening now).
 
 Packet loss is reported separately: rule 150115 when Zeek misses 10% or more of packets in a measuring period, and rule 150069 when the capture port sees almost no traffic, which nearly always means the mirror port has stopped delivering it.
 
@@ -411,6 +437,8 @@ The sensor is designed to be safe on a sensitive network.
 **The Wazuh agent.** It refuses remote commands and has active response disabled, so nothing on the Pi can be run from a manager. The enrolment password is readable by root alone and never appears in the configuration or the logs; set `WAZUH_MANAGER_CA_FILE` to make the agent verify the manager's certificate before enrolling.
 
 **Packages and configuration.** Package repositories are trusted only through signing keys whose fingerprints are fixed in the installer, and only the Wazuh agent may come from the Wazuh repository. The configuration file is read, never executed, and refused if anyone but root can change it. The Zeek digest salt is random for each sensor, and Zeek's notice emails are disabled. The threat intelligence is downloaded over HTTPS with the certificate verified, and every entry is checked before Zeek sees it.
+
+**The ICS parsers.** They are compiled code that runs inside Zeek, so they reach a sensor by one route only: a bundle whose SHA-256 is written in this repository, which is changed by reviewed commits. A bundle on the releases page that is not listed is not used by any sensor. The installer downloads over HTTPS from this repository's releases alone, executes nothing from a bundle, refuses any archive entry that is not a plain file, directory or relative link inside Zeek's two parser directories, and removes setuid and group-write bits. The parsers' source is fixed by commit in `lib/ics-packages.conf`, and the sensor carries no compiler.
 
 **The Pi itself.** `--firewall` closes every inbound port except SSH from the management network. Use SSH keys only (set in Imager), keep the operating system updated, and keep the Pi physically secure, since anyone holding its storage holds the client's network records.
 
@@ -434,13 +462,15 @@ The sensor is designed to be safe on a sensitive network.
 sudo -u zeek /opt/zeek-pinode/bin/zeek-pinode-intel-sync --source /path/to/wazuh/lists
 ```
 
+**The health result says the ICS parsers are missing or outdated.** `/opt/zeek-pinode/bin/zeek-pinode-ics-install --check` says why. Usually no bundle is listed yet for the sensor's Zeek version, or github.com could not be reached during installation: update the repository and run `sudo ./install.sh` again, or give the bundle with `--ics-bundle`. `/var/log/zeek-pinode-install.log` holds the installer's own account. The sensor keeps working in the meantime, with Zeek's Modbus, DNP3 and MQTT analysers.
+
 **Zeek keeps stopping.** Read `journalctl -u zeek` and `sudo -u zeek /opt/zeek/bin/zeekctl diag`. A Pi with too little memory for the chosen `ZEEK_WORKERS` is the usual cause; go back to `auto`.
 
 ## 16. Removing the sensor
 
 ```bash
 cd ~/wazuh-zeek-pinode
-sudo ./uninstall.sh            # removes the sensor's services, scripts and network settings
+sudo ./uninstall.sh            # removes the sensor's services, scripts, ICS parsers and network settings
 sudo ./uninstall.sh --purge    # also removes Zeek, the agent, the configuration, the logs and the key
 ```
 
@@ -457,17 +487,27 @@ sudo tests/run-tests.sh /path/to/UK-Cyber-Defence/wazuh debian
 
 With `--no-manager` the test starts no manager: it checks instead that the agent's configuration passes the agent's own tests, that Zeek wrote each expected record, and that every log the agent is configured to read exists. Wazuh publishes no arm64 manager image, so this is the mode for an arm64 machine such as a Pi.
 
-The GitHub workflow runs `shellcheck`, the Python checks and this test for both operating systems on every push and weekly: with the test manager and its alerts on amd64, and with `--no-manager` on arm64, the Pi's architecture.
+`tests/ics-install-tests.sh` tests the ICS bundle installer on its own, in a throwaway container with synthetic bundles and a stand-in for Zeek: what it must refuse (a wrong or unlisted SHA-256, entries outside the parser directories, links that leave them, devices, bundles for another Zeek version, architecture or set of parsers), and that a refusal or a failed installation leaves the sensor as it was.
+
+The `ci` workflow runs `shellcheck`, the Python checks, the bundle installer's tests and the end-to-end test for both operating systems on every push and weekly: with the test manager and its alerts on amd64, and with `--no-manager` on arm64, the Pi's architecture.
+
+**Building and listing the ICS bundles.** The `ics-bundles` workflow runs `tools/build-ics-bundle.sh` in a clean Ubuntu 26.04 and Debian 13 container on an arm64 and an amd64 runner, and then runs the end-to-end test with `ZEEK_ICS=yes` and the bundle just built (`ICS_BUNDLE=/path/to/bundle.tar.gz tests/run-tests.sh ...` does the same by hand). It runs on pull requests that touch the parsers, the build or the installer, and weekly against the current Zeek package, when it warns if that Zeek version has no listed bundle. It also downloads every listed bundle and checks its SHA-256. Publishing is deliberate and has two steps, so that building a bundle and trusting it are separate decisions:
+
+1. Run the workflow by hand on `main` with **publish** ticked. The tested bundles are attached to a new release, with `SHA256SUMS` and a file `ics-bundles.pins`.
+2. Add the lines of `ics-bundles.pins` to `lib/ics-bundles.conf` in a pull request. Once it is merged, sensors that update install the parsers; lines for earlier Zeek versions stay, for sensors that have not moved yet.
+
+To change a parser's version, change its commit in `lib/ics-packages.conf` (keeping it in step with the server node), let the pull request build and test the bundles, and after merging publish and list them as above.
 
 | Path | Contents |
 |---|---|
 | `install.sh`, `uninstall.sh` | Installer and remover. |
-| `bin/` | `zeek-pinode-configure` (Zeek configuration), `wazuh-agent-configure` (agent configuration), `zeek-pinode-nic-tune`, `zeek-pinode-health`, `zeek-pinode-intel-sync`, `zeek-pinode-touch-logs`. |
-| `lib/` | Shared shell functions, configuration parsing and checking; the threat intelligence list table. |
+| `bin/` | `zeek-pinode-configure` (Zeek configuration), `wazuh-agent-configure` (agent configuration), `zeek-pinode-nic-tune`, `zeek-pinode-health`, `zeek-pinode-intel-sync`, `zeek-pinode-first-seen`, `zeek-pinode-ics-install`, `zeek-pinode-touch-logs`. |
+| `lib/` | Shared shell functions, configuration parsing and checking; the threat intelligence list table; the ICS parsers' commits (`ics-packages.conf`) and the bundles a sensor may install (`ics-bundles.conf`). |
+| `tools/` | `build-ics-bundle.sh`, which the `ics-bundles` workflow runs to build the ICS parser bundles. Never run it on a sensor. |
 | `zeek/site/` | Site policy and the UK Cyber Defence Zeek scripts (shared with the server node). |
 | `systemd/` | Services, timers, the agent drop-in and the log rotation file. |
 | `config/` | Example configuration and the example Ubuntu management-interface file. |
-| `tests/` | End-to-end test and test capture generator. |
+| `tests/` | End-to-end test and test capture generator; the ICS bundle installer's tests and their synthetic bundles. |
 
 ## 18. Licence
 

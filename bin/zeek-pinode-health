@@ -10,13 +10,16 @@
 #    {"ts":"...","_path":"zeek_health","_sensor":"...","_client":"...",
 #     "health":"ok|degraded|down","nodes_running":1,"nodes_total":1,
 #     "crashed":"","disk_used_pct":41,"cpu_temp_c":52,"throttled":"0x0",
-#     "clock_synced":"yes","message":"..."}
+#     "clock_synced":"yes","ics_parsers":"off|on|outdated|missing",
+#     "message":"..."}
 #
 #  down      a Zeek process is not running (Zeek is restarted)
 #  degraded  the log disk is 90% full, the CPU is at or above PI_TEMP_WARN_C,
 #            the Pi is under-voltage or throttled now, or the clock is not
 #            synchronised (a Pi has no battery clock unless one is fitted,
-#            so a bad clock means bad timestamps)
+#            so a bad clock means bad timestamps), or ZEEK_ICS=yes but the
+#            ICS parsers are not installed for the Zeek that is running, or
+#            are not the set this release pins
 #
 #  The result key is "health", not "status", which Wazuh reserves.
 #  --status runs no checks and prints the latest result.
@@ -100,6 +103,14 @@ if command -v timedatectl >/dev/null; then
     esac
 fi
 
+# ICS parsers: on when the generated loader loads them.
+ics="off"
+if [[ "${CFG[ZEEK_ICS]}" == yes ]]; then
+    if grep -qx '# ics-parsers: outdated' -- "${ICS_PACKAGES_ZEEK}" 2>/dev/null; then ics="outdated"
+    elif grep -qx '@load packages' -- "${ICS_PACKAGES_ZEEK}" 2>/dev/null; then ics="on"
+    else ics="missing"; fi
+fi
+
 # ----------------------------------------------------------------- result --
 health="ok"; rc=0; message="Zeek running (${total} process(es))${temp_text}"
 problems=()
@@ -107,6 +118,8 @@ problems=()
 (( temp_c >= CFG[PI_TEMP_WARN_C] )) && problems+=("CPU at ${temp_c}C")
 (( throttled_now )) && problems+=("under-voltage or throttled (${throttled}): check the power supply and cooling")
 [[ "${clock}" == no ]] && problems+=("clock not synchronised")
+[[ "${ics}" == outdated ]] && problems+=("the ICS parsers are not the set this release pins (run zeek-pinode-ics-install)")
+[[ "${ics}" == missing ]] && problems+=("ZEEK_ICS=yes but the ICS parsers are not installed for this Zeek version (run zeek-pinode-ics-install)")
 if (( ${#problems[@]} )); then
     health="degraded"; rc=1
     message="$(IFS=';'; printf '%s' "${problems[*]}")"
@@ -118,11 +131,11 @@ elif (( running < total )); then
     health="down"; rc=2; message="${running} of ${total} Zeek processes running; not running: ${crashed}"
 fi
 
-line="$(printf '{"ts":"%s","_path":"zeek_health","_sensor":"%s",%s"health":"%s","nodes_running":%d,"nodes_total":%d,"crashed":"%s","disk_used_pct":%d,"cpu_temp_c":%d,"throttled":"%s","clock_synced":"%s","message":"%s"}' \
+line="$(printf '{"ts":"%s","_path":"zeek_health","_sensor":"%s",%s"health":"%s","nodes_running":%d,"nodes_total":%d,"crashed":"%s","disk_used_pct":%d,"cpu_temp_c":%d,"throttled":"%s","clock_synced":"%s","ics_parsers":"%s","message":"%s"}' \
     "$(ts)" "$(json_escape "${CFG[ZEEK_SENSOR_NAME]}")" \
     "${CFG[ZEEK_CLIENT]:+\"_client\":\"$(json_escape "${CFG[ZEEK_CLIENT]}")\",}" \
     "${health}" "${running}" "${total}" "$(json_escape "${crashed}")" "${disk_pct}" "${temp_c}" \
-    "${throttled}" "${clock}" "$(json_escape "${message}")")"
+    "${throttled}" "${clock}" "${ics}" "$(json_escape "${message}")")"
 
 # Keep the file small: the agent tolerates truncation.
 if [[ -f "${HEALTH_LOG}" ]] && (( $(stat -c '%s' -- "${HEALTH_LOG}") > HEALTH_LOG_MAX_BYTES )); then

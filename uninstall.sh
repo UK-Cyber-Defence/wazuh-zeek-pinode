@@ -4,7 +4,8 @@
 # -----------------------------------------------------------------------------
 #  Usage : sudo ./uninstall.sh [--purge]
 #
-#  Stops and removes the sensor's systemd units and scripts, and the
+#  Stops and removes the sensor's systemd units and scripts, the ICS parsers
+#  (and the hold that kept Zeek at their version), and the
 #  capture-interface and watchdog settings (the capture interface is managed
 #  by the operating system again after a reboot). Zeek, the Wazuh
 #  agent, the configuration in /etc/zeek-pinode and Zeek's logs are kept unless
@@ -29,6 +30,10 @@ rm -f /etc/systemd/system/wazuh-agent.service.d/zeek-pinode.conf /etc/logrotate.
 rmdir /etc/systemd/system/wazuh-agent.service.d 2>/dev/null || true
 systemctl daemon-reload
 rm -rf /opt/zeek-pinode /opt/zeek/share/zeek/site/ukcd /opt/zeek/share/zeek/site/ukcd-local.zeek
+# The ICS parsers, and the hold that kept Zeek at the version they were built for.
+rm -rf /opt/zeek/lib/zeek/plugins/packages /opt/zeek/share/zeek/site/packages
+mapfile -t zeek_packages < <(dpkg-query -W -f '${Package}\n' 'zeek-*-core' 'zeekctl-*' 2>/dev/null || true)
+(( ${#zeek_packages[@]} == 0 )) || apt-mark unhold "${zeek_packages[@]}" >/dev/null 2>&1 || true
 # Capture-interface and watchdog settings made by install.sh.
 rm -f /etc/NetworkManager/conf.d/90-zeek-pinode.conf /etc/systemd/network/05-zeek-pinode-*.network \
       /etc/systemd/system.conf.d/zeek-pinode-watchdog.conf

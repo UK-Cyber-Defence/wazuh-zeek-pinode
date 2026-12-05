@@ -18,6 +18,9 @@ readonly NODE_STATE_DIR="/var/lib/zeek-pinode"
 readonly NODE_CONFIG_FILE="${ZEEK_PINODE_CONFIG:-/etc/zeek-pinode/zeek-pinode.conf}"
 readonly ZEEK_PINODE_ETC="${ZEEK_PREFIX}/etc/zeek-pinode"
 readonly HEALTH_LOG="${ZEEK_PREFIX}/logs/zeek_health.log"
+# Written by zeek-pinode-configure: loads the ICS parsers when ZEEK_ICS=yes
+# and they are installed for the running Zeek.
+readonly ICS_PACKAGES_ZEEK="${ZEEK_PINODE_ETC}/ics-packages.zeek"
 
 # Every configuration key, with its default.
 declare -A CONFIG_DEFAULTS=(
@@ -33,6 +36,7 @@ declare -A CONFIG_DEFAULTS=(
     [ZEEK_NIC_TUNING]="yes"
     [ZEEK_SHIP_REJECTED]="no"
     [ZEEK_SCAN_IGNORE]=""
+    [ZEEK_ICS]="no"
     [ZEEK_ICS_REPEAT_MINUTES]="10"
     [ZEEK_ALLOWED_SERVICE_DOMAINS]=""
     [ZEEK_DHCP_SERVERS]=""
@@ -255,6 +259,7 @@ validate_zeek_config() {
     split_list "${CFG[ZEEK_SCAN_IGNORE]}" items
     for i in "${items[@]}"; do valid_cidr ZEEK_SCAN_IGNORE "${i}"; done
 
+    valid_yes_no ZEEK_ICS "${CFG[ZEEK_ICS]}"
     valid_uint ZEEK_ICS_REPEAT_MINUTES "${CFG[ZEEK_ICS_REPEAT_MINUTES]}"
     (( CFG[ZEEK_ICS_REPEAT_MINUTES] <= 1440 )) || die "ZEEK_ICS_REPEAT_MINUTES is longer than a day"
     split_list "${CFG[ZEEK_ALLOWED_SERVICE_DOMAINS]}" items
