@@ -414,7 +414,9 @@ sudo tests/run-tests.sh /path/to/UK-Cyber-Defence/wazuh ubuntu
 sudo tests/run-tests.sh /path/to/UK-Cyber-Defence/wazuh debian
 ```
 
-The GitHub workflow runs `shellcheck`, the Python checks and this test on arm64 (the Pi's architecture) and amd64, for both operating systems, on every push and weekly.
+With `--no-manager` the test starts no manager: it checks instead that the agent's configuration passes the agent's own tests, that Zeek wrote each expected record, and that every log the agent is configured to read exists. Wazuh publishes no arm64 manager image, so this is the mode for an arm64 machine such as a Pi.
+
+The GitHub workflow runs `shellcheck`, the Python checks and this test for both operating systems on every push and weekly: with the test manager and its alerts on amd64, and with `--no-manager` on arm64, the Pi's architecture.
 
 | Path | Contents |
 |---|---|

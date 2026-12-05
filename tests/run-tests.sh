@@ -2,10 +2,14 @@
 # =============================================================================
 #  UK Cyber Defence - Zeek Pi node: installer and end-to-end test
 # -----------------------------------------------------------------------------
-#  Usage : sudo tests/run-tests.sh /path/to/UK-Cyber-Defence/wazuh [OS] [--keep]
+#  Usage : sudo tests/run-tests.sh /path/to/UK-Cyber-Defence/wazuh [OS]
+#                                   [--no-manager] [--keep]
 #
-#    OS     ubuntu (Ubuntu 26.04, the default) or debian (Debian 13, the base
-#           of Raspberry Pi OS)
+#    OS            ubuntu (Ubuntu 26.04, the default) or debian (Debian 13,
+#                  the base of Raspberry Pi OS)
+#    --no-manager  run no test manager: check Zeek's own output instead of
+#                  the alerts (for hosts where the manager image cannot run,
+#                  such as arm64 CI runners)
 #
 #  Needs a Linux host with Docker, tcpreplay, iproute2 and python3-scapy.
 #  Everything runs on the test host; nothing is sent elsewhere.
@@ -25,8 +29,11 @@
 #
 #  The node container has the host's architecture, so on an arm64 host (a
 #  Pi, or an arm64 CI runner) this tests the arm64 packages a Pi installs.
-#  MANAGER_PLATFORM=linux/amd64 runs the test manager under emulation where
-#  no native manager image exists.
+#  Wazuh publishes no arm64 manager image and under emulation the amd64 one
+#  will not restart, so on arm64 use --no-manager: it checks the agent's
+#  configuration, Zeek's records and the agent's log files instead of the
+#  alerts, which CI checks on amd64. MANAGER_PLATFORM=linux/<arch> picks the
+#  manager image's platform where another one does work.
 #  Behind a TLS-inspecting proxy set BUILD_CA=/path/to/ca.pem; it is added to
 #  the test container's trust store only.
 # =============================================================================
@@ -47,10 +54,12 @@ readonly PASS
 RULES_REPO="${1:-}"
 OS="ubuntu"
 KEEP=0
+NO_MANAGER=0
 for a in "${@:2}"; do
     case "${a}" in
         ubuntu|debian) OS="${a}" ;;
         --keep) KEEP=1 ;;
+        --no-manager) NO_MANAGER=1 ;;
         *) echo "unknown argument ${a}" >&2; exit 2 ;;
     esac
 done
@@ -75,8 +84,9 @@ trap cleanup EXIT
 mkdir -p "${OUT}"
 
 # ---------------------------------------------------------------- manager --
-log "starting a test Wazuh manager ${WAZUH_VERSION}"
 docker rm -f "${MANAGER}" "${NODE}" >/dev/null 2>&1 || true
+if (( ! NO_MANAGER )); then
+log "starting a test Wazuh manager ${WAZUH_VERSION}"
 platform=()
 [[ -n "${MANAGER_PLATFORM:-}" ]] && platform=(--platform "${MANAGER_PLATFORM}")
 docker run -d "${platform[@]}" --name "${MANAGER}" -p 127.0.0.1:1514:1514 -p 127.0.0.1:1515:1515 \
@@ -115,6 +125,8 @@ echo "the test manager did not start" >&2
 /var/ossec/bin/wazuh-control status >&2 || true
 exit 1
 EOS
+
+fi
 
 # ------------------------------------------------------------ install.sh --
 log "creating the capture veth pair"
@@ -178,15 +190,26 @@ setpriv --reuid=zeek --regid=zeek --init-groups --inh-caps=+net_raw,+net_admin \
         --ambient-caps=+net_raw,+net_admin /opt/zeek/bin/zeekctl deploy >/dev/null
 as_zeek /opt/zeek-pinode/bin/zeek-pinode-touch-logs             # ExecStartPost
 as_zeek /opt/zeek-pinode/bin/zeek-pinode-health || true         # ExecStartPost
-/var/ossec/bin/wazuh-control start >/dev/null                   # wazuh-agent.service
 EOS
-for _ in $(seq 1 30); do
-    node grep -q "^status='connected'" /var/ossec/var/run/wazuh-agentd.state 2>/dev/null && break
-    sleep 5
-done
-node grep -q "^status='connected'" /var/ossec/var/run/wazuh-agentd.state ||
-    { node tail -n 20 /var/ossec/logs/ossec.log >&2; log "FAIL: the agent did not connect"; exit 1; }
-log "agent connected; Zeek: $(node setpriv --reuid=zeek --regid=zeek --init-groups /opt/zeek/bin/zeekctl status | awk 'NR > 1 {print $1 " " $2 " " $4}' | paste -sd, -)"
+if (( NO_MANAGER )); then
+    # With no manager to enrol with, the agent cannot start; test its
+    # configuration instead.
+    node bash -c '/var/ossec/bin/wazuh-agentd -t && /var/ossec/bin/wazuh-logcollector -t && /var/ossec/bin/wazuh-modulesd -t' >/dev/null 2>&1 ||
+        { log "FAIL: the agent configuration does not pass its own test"; exit 1; }
+    log "agent configuration valid (no manager to connect to)"
+else
+    node /var/ossec/bin/wazuh-control start >/dev/null          # wazuh-agent.service
+fi
+if (( ! NO_MANAGER )); then
+    for _ in $(seq 1 30); do
+        node grep -q "^status='connected'" /var/ossec/var/run/wazuh-agentd.state 2>/dev/null && break
+        sleep 5
+    done
+    node grep -q "^status='connected'" /var/ossec/var/run/wazuh-agentd.state ||
+        { node tail -n 20 /var/ossec/logs/ossec.log >&2; log "FAIL: the agent did not connect"; exit 1; }
+    log "agent connected"
+fi
+log "Zeek: $(node setpriv --reuid=zeek --regid=zeek --init-groups /opt/zeek/bin/zeekctl status | awk 'NR > 1 {print $1 " " $2 " " $4}' | paste -sd, -) on $(node uname -m)"
 
 log "seeding intel files from ${RULES_REPO}/lists"
 tar -C "${RULES_REPO}" -cf - lists | node setpriv --reuid=zeek --regid=zeek --init-groups tar -C /tmp -xf -
@@ -198,52 +221,104 @@ log "replaying the test capture"
 python3 -I "${ROOT}/tests/gen-test-pcap.py" "${OUT}/test.pcap"
 tcpreplay -q -i zp-cap1 --mbps 5 "${OUT}/test.pcap" >/dev/null
 
-EXPECTED=(
-    132704 "rejected connections from one source"
-    150000 "internet host reached an administrative service"
-    150001 "internal host used SMB towards the internet"
-    150004 "cleartext service"
-    150011 "NXDOMAIN burst (DGA)"
-    150012 "long DNS name"
-    150020 "Log4Shell in URL"
-    150021 "Log4Shell in User-Agent"
-    150022 "executable fetched by IP address"
-    150030 "DNS over HTTPS"
-    150041 "executable download"
-    150051 "UKCD::Port_Scan notice"
-    150065 "UKCD::DNS_Tunnelling notice"
-    150077 "intel: connection to a listed address"
-    150078 "intel: listed domain looked up"
-    150079 "intel: listed attacker connected in"
-    150085 "cleartext FTP login"
-    150088 "default SNMP community"
-    150090 "RDP session"
-)
+if (( NO_MANAGER )); then
+    # Zeek's own records, one per detection the rules use: log, text, what.
+    EXPECTED=(
+        conn_wazuh.log '"ukcd_reason":"rejected"' "rejected connections recorded"
+        conn_wazuh.log '"ukcd_reason":"inbound_admin_service"' "internet host reached an administrative service"
+        conn_wazuh.log '"ukcd_reason":"outbound_risky_service"' "internal host used SMB towards the internet"
+        conn_wazuh.log '"ukcd_reason":"cleartext_service"' "cleartext service"
+        dns.log '"rcode_name":"NXDOMAIN"' "NXDOMAIN lookups"
+        http.log 'jndi:ldap' "Log4Shell request"
+        files_wazuh.log '"mime_type":"application/x-dosexec"' "executable download"
+        ssl.log '"server_name":"dns.google"' "DNS over HTTPS"
+        notice.log '"note":"UKCD::Port_Scan"' "UKCD::Port_Scan notice"
+        notice.log '"note":"UKCD::DNS_Tunnelling"' "UKCD::DNS_Tunnelling notice"
+        intel.log '"seen.where":"Conn::IN_RESP"' "intel: connection to a listed address"
+        intel.log '"seen.where":"DNS::IN_REQUEST"' "intel: listed domain looked up"
+        intel.log '"seen.where":"Conn::IN_ORIG"' "intel: listed attacker connected in"
+        ftp.log '"user":"backup"' "cleartext FTP login"
+        snmp.log '"community":"public"' "default SNMP community"
+        rdp.log '"_client":"TEST"' "RDP session, with the sensor's log fields"
+    )
+    found() { node grep -qF -- "$2" "/opt/zeek/logs/current/$1" 2>/dev/null; }
 
-# Zeek raises the scan and tunnelling notices when its 5-minute counting
-# interval ends, so wait up to 8 minutes for every expected alert.
-log "waiting for the alerts (up to 8 minutes)"
-for _ in $(seq 1 48); do
-    sleep 10
-    docker exec "${MANAGER}" cat /var/ossec/logs/alerts/alerts.json > "${OUT}/alerts.json"
-    missing=0
-    for ((i = 0; i < ${#EXPECTED[@]}; i += 2)); do
-        grep -q "\"id\":\"${EXPECTED[i]}\"" "${OUT}/alerts.json" || { missing=1; break; }
+    # Zeek raises the scan and tunnelling notices when its 5-minute counting
+    # interval ends, so wait up to 8 minutes for every expected record.
+    log "waiting for Zeek's records (up to 8 minutes)"
+    for _ in $(seq 1 48); do
+        sleep 10
+        missing=0
+        for ((i = 0; i < ${#EXPECTED[@]}; i += 3)); do
+            found "${EXPECTED[i]}" "${EXPECTED[i + 1]}" || { missing=1; break; }
+        done
+        (( missing == 0 )) && break
     done
-    (( missing == 0 )) && break
-done
 
-# ------------------------------------------------------------------ check --
-fail=0
-for ((i = 0; i < ${#EXPECTED[@]}; i += 2)); do
-    if grep -q "\"id\":\"${EXPECTED[i]}\"" "${OUT}/alerts.json"; then
-        printf '  PASS %s %s\n' "${EXPECTED[i]}" "${EXPECTED[i + 1]}"
+    fail=0
+    for ((i = 0; i < ${#EXPECTED[@]}; i += 3)); do
+        if found "${EXPECTED[i]}" "${EXPECTED[i + 1]}"; then
+            printf '  PASS %-16s %s\n' "${EXPECTED[i]}" "${EXPECTED[i + 2]}"
+        else
+            printf '  FAIL %-16s %s\n' "${EXPECTED[i]}" "${EXPECTED[i + 2]}"; fail=1
+        fi
+    done
+    # Every log the agent is configured to read exists for it to open.
+    # shellcheck disable=SC2016  # expanded inside the container
+    if node bash -c 'for f in $(grep -o "/opt/zeek/logs/current/[a-z_]*\.log" /var/ossec/etc/ossec.conf); do [[ -e "$f" ]] || exit 1; done'; then
+        printf '  PASS %-16s %s\n' "agent" "every log in the agent configuration exists"
     else
-        printf '  FAIL %s %s\n' "${EXPECTED[i]}" "${EXPECTED[i + 1]}"; fail=1
+        printf '  FAIL %-16s %s\n' "agent" "every log in the agent configuration exists"; fail=1
     fi
-done
+else
+    EXPECTED=(
+        132704 "rejected connections from one source"
+        150000 "internet host reached an administrative service"
+        150001 "internal host used SMB towards the internet"
+        150004 "cleartext service"
+        150011 "NXDOMAIN burst (DGA)"
+        150012 "long DNS name"
+        150020 "Log4Shell in URL"
+        150021 "Log4Shell in User-Agent"
+        150022 "executable fetched by IP address"
+        150030 "DNS over HTTPS"
+        150041 "executable download"
+        150051 "UKCD::Port_Scan notice"
+        150065 "UKCD::DNS_Tunnelling notice"
+        150077 "intel: connection to a listed address"
+        150078 "intel: listed domain looked up"
+        150079 "intel: listed attacker connected in"
+        150085 "cleartext FTP login"
+        150088 "default SNMP community"
+        150090 "RDP session"
+    )
+
+    # Zeek raises the scan and tunnelling notices when its 5-minute counting
+    # interval ends, so wait up to 8 minutes for every expected alert.
+    log "waiting for the alerts (up to 8 minutes)"
+    for _ in $(seq 1 48); do
+        sleep 10
+        docker exec "${MANAGER}" cat /var/ossec/logs/alerts/alerts.json > "${OUT}/alerts.json"
+        missing=0
+        for ((i = 0; i < ${#EXPECTED[@]}; i += 2)); do
+            grep -q "\"id\":\"${EXPECTED[i]}\"" "${OUT}/alerts.json" || { missing=1; break; }
+        done
+        (( missing == 0 )) && break
+    done
+
+    # ------------------------------------------------------------------ check --
+    fail=0
+    for ((i = 0; i < ${#EXPECTED[@]}; i += 2)); do
+        if grep -q "\"id\":\"${EXPECTED[i]}\"" "${OUT}/alerts.json"; then
+            printf '  PASS %s %s\n' "${EXPECTED[i]}" "${EXPECTED[i + 1]}"
+        else
+            printf '  FAIL %s %s\n' "${EXPECTED[i]}" "${EXPECTED[i + 1]}"; fail=1
+        fi
+    done
+fi
+
 node tail -n 1 /opt/zeek/logs/zeek_health.log > "${OUT}/health.json"
 log "health line: $(cat "${OUT}/health.json")"
 
-if (( fail == 0 )); then log "all checks passed on ${IMAGE}"; else log "some checks FAILED; alerts are in ${OUT}/alerts.json"; fi
+if (( fail == 0 )); then log "all checks passed on ${IMAGE} ($(node uname -m))"; else log "some checks FAILED; results are in ${OUT}"; fi
 exit "${fail}"
