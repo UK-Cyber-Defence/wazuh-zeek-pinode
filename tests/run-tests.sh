@@ -208,7 +208,7 @@ if [[ -n "${ICS_BUNDLE}" ]]; then
         { grep -i 'ics' "${OUT}/install.log" | tail -n 20 >&2; log "FAIL: install.sh did not install the ICS parsers"; exit 1; }
     node bash -c 'apt-mark showhold | grep -q "^zeek-.*-core$"' || { log "FAIL: Zeek is not held at the parsers' version"; exit 1; }
     # shellcheck disable=SC2016  # a dpkg-query format, not a shell expansion
-    log "ICS parsers installed: $(node sh -c '/opt/zeek/bin/zeek -N | grep -c ICSNPP') plugins; Zeek held at $(node dpkg-query -W -f '${Version}' zeek-9.0-core)"
+    log "ICS parsers installed: $(node grep -c '^icsnpp-' /opt/zeek-pinode/ics-installed); Zeek held at $(node dpkg-query -W -f '${Version}' zeek-9.0-core)"
 fi
 
 # -------------------------------------------------- the units, by hand --
