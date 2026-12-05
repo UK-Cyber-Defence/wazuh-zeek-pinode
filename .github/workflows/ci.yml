@@ -23,7 +23,7 @@ jobs:
             bin/zeek-pinode-configure bin/zeek-pinode-health bin/zeek-pinode-nic-tune \
             bin/zeek-pinode-touch-logs bin/wazuh-agent-configure
       - name: python
-        run: python3 -m py_compile bin/zeek-pinode-intel-sync tests/gen-test-pcap.py
+        run: python3 -m py_compile bin/zeek-pinode-intel-sync bin/zeek-pinode-first-seen tests/gen-test-pcap.py
 
   # install.sh on a clean Ubuntu 26.04 and Debian 13 (Raspberry Pi OS) system,
   # on arm64 (the Pi's architecture) and amd64, then traffic through Zeek.
