@@ -65,7 +65,7 @@ esac
 log() { printf '%s [run-tests] %s\n' "$(date -u '+%H:%M:%SZ')" "$*" >&2; }
 node() { docker exec -i "${NODE}" "$@"; }
 
-# shellcheck disable=SC2317  # called by the EXIT trap
+# shellcheck disable=SC2317,SC2329  # called by the EXIT trap
 cleanup() {
     (( KEEP )) && { log "--keep: leaving the test containers and veth pair"; return; }
     docker rm -f "${NODE}" "${MANAGER}" >/dev/null 2>&1 || true

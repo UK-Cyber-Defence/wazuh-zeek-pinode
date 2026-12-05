@@ -1,4 +1,26 @@
-# Wazuh Zeek Pi Node — UK Cyber Defence
+<a href="https://cyber-defence.io"><picture><source media="(prefers-color-scheme: dark)" srcset="images/logo-dark.svg"><img src="images/logo-light.svg" alt="UK Cyber Defence" align="right" width="100" height="100"></picture></a>
+
+# Wazuh Zeek Pi Node — UK Cyber Defence [![UK Cyber Defence][brand-shield]][site-url]
+> A Zeek network sensor on a Raspberry Pi that reports to Wazuh: small, quiet and at home on any site.
+
+[![CI][ci-shield]][ci-url]
+[![Stars][stars-shield]][stars-url]
+[![Forks][forks-shield]][forks-url]
+[![Licence][license-shield]][license-url]
+[![Last commit][commit-shield]][commit-url]
+[![Raspberry Pi 4 | 5][pi-shield]][pi-url]
+[![Zeek 9.0 LTS][zeek-shield]][zeek-url]
+[![Wazuh 4.14][wazuh-shield]][wazuh-url]
+[![Raspberry Pi OS 64-bit][pios-shield]][pios-url]
+[![Ubuntu 26.04 LTS][ubuntu-shield]][ubuntu-url]
+[![Community][matrix-shield]][matrix-url]
+[![Visit us][site-shield]][site-url]
+
+<p align="center">
+  <a href="https://cyber-defence.io"><strong>UK Cyber Defence »</strong></a>
+  <br />
+  <a href="https://docs.zeek.org/">Zeek Docs</a> · <a href="https://documentation.wazuh.com/4.14/">Wazuh Docs</a> · <a href="https://www.raspberrypi.com/documentation/">Raspberry Pi Docs</a> · <a href="https://github.com/UK-Cyber-Defence/wazuh">Wazuh Rules</a> · <a href="https://github.com/UK-Cyber-Defence/wazuh-zeek-node">Server Edition</a> · <a href="https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode/issues">Report an issue</a>
+</p>
 
 A network sensor built on a Raspberry Pi. It watches a network with [Zeek](https://zeek.org/) and reports what it finds to UK Cyber Defence's Wazuh managers, where the Zeek rules in the public ruleset, [UK-Cyber-Defence/wazuh](https://github.com/UK-Cyber-Defence/wazuh), turn it into alerts in Pulse. It is the Raspberry Pi edition of [UK-Cyber-Defence/wazuh-zeek-node](https://github.com/UK-Cyber-Defence/wazuh-zeek-node): the same Zeek scripts, the same logs and the same rules, installed directly on the Pi with no containers, and tuned for a small, low-power, unattended device.
 
@@ -411,3 +433,30 @@ Released under the [MIT licence](LICENSE), copyright 2026 UK Cyber Defence Ltd. 
 ## Author
 
 **Peter Bassill** — [UK Cyber Defence](https://cyber-defence.io) ([peter@cyber-defence.io](mailto:peter@cyber-defence.io))
+
+<!-- Badges -->
+[brand-shield]: https://img.shields.io/badge/UK%20Cyber%20Defence-Detect%20%C2%B7%20Defend%20%C2%B7%20Disrupt-39b7c4
+[site-shield]: https://img.shields.io/badge/Visit%20us-cyber--defence.io-39b7c4
+[site-url]: https://cyber-defence.io
+[stars-shield]: https://img.shields.io/github/stars/UK-Cyber-Defence/wazuh-zeek-pinode
+[stars-url]: https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode/stargazers
+[forks-shield]: https://img.shields.io/github/forks/UK-Cyber-Defence/wazuh-zeek-pinode
+[forks-url]: https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode/network/members
+[license-shield]: https://img.shields.io/github/license/UK-Cyber-Defence/wazuh-zeek-pinode
+[license-url]: https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode/blob/main/LICENSE
+[commit-shield]: https://img.shields.io/github/last-commit/UK-Cyber-Defence/wazuh-zeek-pinode
+[commit-url]: https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode/commits/main
+[wazuh-shield]: https://img.shields.io/badge/Wazuh-4.14-3595F9
+[wazuh-url]: https://documentation.wazuh.com/4.14/
+[matrix-shield]: https://img.shields.io/badge/Community-%23community%3Acomms.cyber--defence.io-000000?logo=matrix&logoColor=white
+[matrix-url]: https://matrix.to/#/#community:comms.cyber-defence.io
+[ci-shield]: https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode/actions/workflows/ci.yml/badge.svg?branch=main
+[ci-url]: https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode/actions/workflows/ci.yml
+[zeek-shield]: https://img.shields.io/badge/Zeek-9.0%20LTS-00447C
+[zeek-url]: https://zeek.org/
+[ubuntu-shield]: https://img.shields.io/badge/Ubuntu-26.04%20LTS-E95420?logo=ubuntu&logoColor=white
+[ubuntu-url]: https://ubuntu.com/server
+[pi-shield]: https://img.shields.io/badge/Raspberry%20Pi-4%20%7C%205-A22846?logo=raspberrypi&logoColor=white
+[pi-url]: https://www.raspberrypi.com/products/
+[pios-shield]: https://img.shields.io/badge/Raspberry%20Pi%20OS-64--bit-A22846?logo=raspberrypi&logoColor=white
+[pios-url]: https://www.raspberrypi.com/software/
