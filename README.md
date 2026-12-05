@@ -163,7 +163,7 @@ You need three things from the SOC before installing:
 2. **The client short code** as stored in Pulse (for example `CUST`). It is added to every record and decides the agent group.
 3. **The agent group** `Linux_<code>` must exist on the managers, or enrolment fails. On the Wazuh master node: `sudo /var/ossec/bin/agent_groups -a -g Linux_CUST -q`.
 
-The managers must also have the Zeek rules (`rules/132700-zeek.xml` and `rules/150000-zeek_sensor.xml`) deployed from the ruleset repository, with its two seed lists `zeek-approved-inbound-hosts` and `zeek-domain-controllers` declared. The ruleset's README describes this.
+The managers must also have the Zeek rules (`rules/132700-zeek.xml`, `rules/150000-zeek_sensor.xml` and, for industrial networks, `rules/150200-zeek_ics.xml`) deployed from the ruleset repository, with its four seed lists `zeek-approved-inbound-hosts`, `zeek-domain-controllers`, `zeek-ics-masters` and `zeek-ics-engineering` declared. Fill in `zeek-domain-controllers` before the sensor goes live, or replication between domain controllers alerts as DCSync; on a plant network fill in the two ICS lists as well (see [section 12](#12-what-the-sensor-sends-and-detects)). The ruleset's README describes this.
 
 ## 8. Install the sensor
 
@@ -311,6 +311,9 @@ All settings live in `/etc/zeek-pinode/zeek-pinode.conf` as `KEY=value` lines. T
 | `ZEEK_NIC_TUNING` | `yes` | Turn off the capture port's offloads and enable promiscuous mode at start-up. |
 | `ZEEK_SHIP_REJECTED` | `no` | Also send every refused connection attempt to Wazuh, for the Wazuh blog rules 132703 and 132704. The sensor's own scan detection reports scans either way. |
 | `ZEEK_SCAN_IGNORE` | | Sources never reported as scanners, such as an authorised vulnerability scanner. |
+| `ZEEK_ICS_REPEAT_MINUTES` | `10` | An identical industrial operation is reported once and then at most once in this many minutes, with a count of the repeats. |
+| `ZEEK_ALLOWED_SERVICE_DOMAINS` | | Domains of remote access tools, tunnelling services and file-sharing sites the client uses legitimately (for example `teamviewer.com`). They are never reported. |
+| `ZEEK_DHCP_SERVERS` | | The network's DHCP servers. When set, any other host answering DHCP requests is reported as a rogue DHCP server. |
 | `ZEEK_INTEL_SYNC` | `yes` | Refresh the threat intelligence daily. |
 | `ZEEK_INTEL_BASE_URL` | the public ruleset's `lists/` | Where the intelligence lists come from. |
 | `PI_TEMP_WARN_C` | `80` | CPU temperature at which the health check reports the sensor as degraded (50 to 85). |
@@ -334,18 +337,30 @@ Zeek writes its logs as JSON. Every record carries `_path` (the log it came from
 |---|---|---|
 | `notice` | low | Zeek's and the sensor's detections: scans, password guessing, DNS tunnelling, TLS weaknesses, Heartbleed, packet loss. |
 | `intel` | low | Sightings of indicators from the UK Cyber Defence lists. |
-| `conn_wazuh` | low | Only connections worth an alert: internet hosts reaching internal administrative services, internal hosts using SMB, RDP and similar towards the internet, large uploads, long connections to the internet, cleartext services. |
-| `files_wazuh` | low | Only executables, scripts, installers and disk images transferred. |
+| `conn_wazuh` | low | Only connections worth an alert: internet hosts reaching internal administrative or industrial services, internal hosts using SMB, RDP, industrial protocols and similar towards the internet, SSH on other ports, SOCKS or IRC to the internet, large uploads, long connections to the internet, cleartext services. |
+| `files_wazuh` | low | Only executables, scripts, installers and disk images transferred, including executables named as documents or images. |
+| `ics_wazuh` | low | Industrial control system operations (below). |
+| `kerberos_wazuh`, `ntlm_wazuh`, `dce_rpc_wazuh`, `smb_files_wazuh` | low | Only the Windows records the rules use: Kerberoasting, Kerberos and NTLM password spraying, account guessing, DCSync, registry hive dumps, remote service, task and WMI execution, coerced authentication, PrintNightmare, Zerologon, tools written to administrative shares. |
 | `dns` | high | DGA malware, DNS tunnelling, unusually long names. |
 | `http`, `ssl` | medium | Log4Shell, payloads fetched by IP address, PowerShell web requests, path traversal, passwords over plain HTTP, DNS over HTTPS. |
 | `ssh`, `ftp`, `snmp`, `rdp`, `software`, `smb_mapping` | low | Logins from the internet, cleartext FTP, default SNMP communities, legacy RDP, administrative shares, new software. |
 | `capture_loss`, `reporter` | low | Sensor health. |
 
-`kerberos`, `ntlm`, `dce_rpc` and `smb_files` add Kerberoasting, password spraying, DCSync and remote service and task creation detections. They are busy where Windows servers talk to each other, so add them only where the Pi watches domain-controller traffic, and fill in the `zeek-domain-controllers` list on the managers first. The health line in `/opt/zeek/logs/zeek_health.log` is always sent.
+The full `kerberos`, `ntlm`, `dce_rpc` and `smb_files` logs are busy where Windows servers talk to each other; the `_wazuh` copies carry only what the rules use, and the rules match either. The health line in `/opt/zeek/logs/zeek_health.log` is always sent. A sensor installed before these logs existed keeps the `WAZUH_LOGS` line in its configuration file: add `ics_wazuh kerberos_wazuh ntlm_wazuh dce_rpc_wazuh smb_files_wazuh` to it when upgrading.
 
-The sensor adds its own Zeek scripts to Zeek's standard detections: port and address scan detection (`UKCD::Port_Scan`, `UKCD::Address_Scan`), DNS tunnelling detection (`UKCD::DNS_Tunnelling`), and daily threat intelligence. `zeek-pinode-intel-sync` downloads the Hive lists and the malicious-ioc lists from the ruleset repository, checks every entry, and writes them in `/var/lib/zeek-pinode/intel/`. Zeek then matches the indicators against every connection, DNS lookup, web host name, TLS server name and file it sees. An indicator expires three days after its last refresh, so entries removed from the lists drop out of the sensor.
+The sensor adds its own Zeek scripts to Zeek's standard detections: port and address scan detection (`UKCD::Port_Scan`, `UKCD::Address_Scan`), DNS tunnelling detection (`UKCD::DNS_Tunnelling`), the use of about forty remote access tools, tunnelling services and anonymous file-sharing sites (`UKCD::Remote_Access_Tool`, `UKCD::Tunnel_Service`, `UKCD::File_Sharing_Service`, once per host and service per day), LDAP passwords sent without TLS (`UKCD::LDAP_Cleartext_Bind`), servers accepting SMB version 1 (`UKCD::SMBv1_In_Use`), rogue DHCP servers when `ZEEK_DHCP_SERVERS` is set (`UKCD::Unknown_DHCP_Server`), cryptocurrency miners signing in to a pool, and daily threat intelligence. `zeek-pinode-intel-sync` downloads the Hive lists and the malicious-ioc lists from the ruleset repository, checks every entry, and writes them in `/var/lib/zeek-pinode/intel/`. Zeek then matches the indicators against every connection, DNS lookup, web host name, TLS server name and file it sees. An indicator expires three days after its last refresh, so entries removed from the lists drop out of the sensor.
 
-The alerts themselves come from the ruleset's rules 132700 to 132732 and 150000 to 150119, described in its README under *Zeek Network Sensor Rules*. The Pi node and the server node produce identical records, so the same rules serve both.
+The alerts themselves come from the ruleset's rules 132700 to 132733, 150000 to 150138 and 150200 to 150256, described in its README under *Zeek Network Sensor Rules*. The Pi node and the server node produce identical records, so the same rules serve both.
+
+### Industrial control systems
+
+A Pi on a plant or building-management switch is often the only view of controllers, RTUs and building systems, which rarely run an agent. The sensor turns Zeek's own Modbus, DNP3 and MQTT analysis into one record per operation in `ics_wazuh.log`, with the same fields for every protocol: `ics_protocol`, `ics_category`, `ics_operation`, `ics_detail` (register addresses and values, the diagnostics sub-function, the DNP3 output and command, the MQTT client; never a password), `ics_unit`, `ics_status`, `ics_src` (the host that issued the operation), `ics_dst`, `ics_direction` and `ics_repeats`.
+
+It reports writes to coils and registers, DNP3 output commands, stops, restarts and forced listen-only mode, program, UMAS, firmware and file transfers, configuration and clock changes, refused MQTT sign-ins, device identification, diagnostics, protocol errors, and outstations reporting a restart or trouble. Reads inside the monitored networks are the plant's polling and are never sent. An identical operation (the same hosts, protocol, operation, unit and result) is sent at most once every `ZEEK_ICS_REPEAT_MINUTES`, and the next record says how many were held back, so a register written every second reaches Wazuh every ten minutes, not every second; refused sign-ins repeat every ten seconds instead, so password guessing still arrives as a series. The script is the server node's `ics.zeek`, so both produce the same records; the server node can also load the CISA ICSNPP parsers for S7comm, EtherNet/IP, BACnet, OPC UA and other protocols, which the Pi node does not yet build.
+
+The rules grade each operation by direction and by who issued it. Anything from the internet is level 12. Inside the network the managers' lists decide: `zeek-ics-masters` holds the SCADA servers and HMIs whose routine writes are counted but not stored, and `zeek-ics-engineering` the engineering workstations whose program and state changes are recorded at levels 3 to 7. A stop, restart or program download from a host on neither list is level 12. Until both lists are filled in, every write, command and change is treated as coming from an unapproved host.
+
+Industrial ports (Modbus, S7, DNP3, EtherNet/IP, BACnet, IEC 60870-5-104, OPC UA, Niagara Fox, CODESYS, Omron FINS, GE SRTP, PROFINET, HART-IP, MELSEC and others) are also checked at connection level, so an internet host reaching one, or an internal host using one towards the internet, raises an alert whether or not Zeek parses the protocol.
 
 ## 13. Health checks and Pi-specific alerts
 

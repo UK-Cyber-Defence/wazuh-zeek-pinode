@@ -168,6 +168,7 @@ ZEEK_SENSOR_NAME=zeek-pinode-test
 ZEEK_CLIENT=TEST
 ZEEK_INTEL_SYNC=no
 ZEEK_SHIP_REJECTED=yes
+ZEEK_DHCP_SERVERS=192.168.10.1
 WAZUH_MANAGER=127.0.0.1
 WAZUH_AGENT_GROUPS=default
 EOF
@@ -180,14 +181,15 @@ log "install.sh completed ($(grep -c '\[install\]' "${OUT}/install.log") steps l
 
 # -------------------------------------------------- the units, by hand --
 log "starting Zeek and the agent as the units would"
-node bash <<'EOS'
+node bash <<'EOS' || { log "FAIL: Zeek did not start (output above)"; exit 1; }
 set -euo pipefail
 as_zeek() { setpriv --reuid=zeek --regid=zeek --init-groups "$@"; }
 /opt/zeek-pinode/bin/zeek-pinode-nic-tune                       # zeek-nic-tune.service
 /opt/zeek-pinode/bin/zeek-pinode-configure                      # zeek.service ExecStartPre (+)
 cd /                                                            # zeek.service ExecStart, as zeek with ambient caps
 setpriv --reuid=zeek --regid=zeek --init-groups --inh-caps=+net_raw,+net_admin \
-        --ambient-caps=+net_raw,+net_admin /opt/zeek/bin/zeekctl deploy >/dev/null
+        --ambient-caps=+net_raw,+net_admin /opt/zeek/bin/zeekctl deploy > /tmp/deploy.log 2>&1 ||
+    { tail -n 20 /tmp/deploy.log >&2; exit 1; }
 as_zeek /opt/zeek-pinode/bin/zeek-pinode-touch-logs             # ExecStartPost
 as_zeek /opt/zeek-pinode/bin/zeek-pinode-health || true         # ExecStartPost
 EOS
@@ -208,6 +210,20 @@ if (( ! NO_MANAGER )); then
     node grep -q "^status='connected'" /var/ossec/var/run/wazuh-agentd.state ||
         { node tail -n 20 /var/ossec/logs/ossec.log >&2; log "FAIL: the agent did not connect"; exit 1; }
     log "agent connected"
+    # On first contact the manager sends the agent its group's shared
+    # configuration and the agent reloads its daemons. The log collector can
+    # miss records written during that reload, so wait for it to finish.
+    for _ in $(seq 1 24); do
+        node grep -q "reloading due to shared configuration changes" /var/ossec/logs/ossec.log && break
+        sleep 5
+    done
+    for _ in $(seq 1 30); do
+        sleep 5
+        node /var/ossec/bin/wazuh-control status 2>/dev/null | grep -q 'wazuh-logcollector is running' &&
+            node grep -q "^status='connected'" /var/ossec/var/run/wazuh-agentd.state && break
+    done
+    sleep 10
+    log "agent settled after its shared configuration"
 fi
 log "Zeek: $(node setpriv --reuid=zeek --regid=zeek --init-groups /opt/zeek/bin/zeekctl status | awk 'NR > 1 {print $1 " " $2 " " $4}' | paste -sd, -) on $(node uname -m)"
 
@@ -240,6 +256,29 @@ if (( NO_MANAGER )); then
         ftp.log '"user":"backup"' "cleartext FTP login"
         snmp.log '"community":"public"' "default SNMP community"
         rdp.log '"_client":"TEST"' "RDP session, with the sensor's log fields"
+        conn_wazuh.log '"ukcd_reason":"outbound_tunnel_service"' "SSH to the internet on port 443"
+        files_wazuh.log '"filename":"invoice-2291.pdf"' "executable disguised as a PDF"
+        http.log 'sqlmap/' "web attack tool"
+        http.log 'CertUtil URL Agent' "certutil download"
+        notice.log '"note":"UKCD::Remote_Access_Tool"' "remote access tool"
+        notice.log '"note":"UKCD::Tunnel_Service"' "tunnelling service"
+        notice.log '"note":"UKCD::File_Sharing_Service"' "file-sharing site"
+        notice.log 'Cryptocurrency mining' "mining pool sign-in"
+        notice.log '"note":"UKCD::LDAP_Cleartext_Bind"' "LDAP password in clear"
+        notice.log '"note":"UKCD::SMBv1_In_Use"' "SMB version 1 accepted"
+        notice.log '"note":"UKCD::Unknown_DHCP_Server"' "rogue DHCP server"
+        dce_rpc_wazuh.log '"operation":"DRSGetNCChanges"' "DCSync call"
+        dce_rpc_wazuh.log '"operation":"BaseRegSaveKey"' "registry hive saved"
+        dce_rpc_wazuh.log '"operation":"EfsRpcOpenFileRaw"' "PetitPotam call"
+        ics_wazuh.log '"ics_operation":"WRITE_SINGLE_REGISTER"' "ICS: Modbus register write"
+        ics_wazuh.log '"ics_direction":"inbound"' "ICS: operation from the internet"
+        ics_wazuh.log '"ics_category":"discovery"' "ICS: device identification"
+        ics_wazuh.log '"ics_detail":"Force Listen Only Mode"' "ICS: Modbus forced listen-only"
+        ics_wazuh.log '"ics_status":"ILLEGAL_FUNCTION"' "ICS: Modbus exception"
+        ics_wazuh.log '"ics_detail":"CROB index 3 Latch On"' "ICS: DNP3 direct operate"
+        ics_wazuh.log '"ics_operation":"COLD_RESTART"' "ICS: DNP3 cold restart"
+        ics_wazuh.log '"ics_operation":"DEVICE_RESTART"' "ICS: DNP3 restart reported"
+        ics_wazuh.log '"ics_category":"auth_failure"' "ICS: MQTT sign-in refused"
     )
     found() { node grep -qF -- "$2" "/opt/zeek/logs/current/$1" 2>/dev/null; }
 
@@ -291,6 +330,30 @@ else
         150085 "cleartext FTP login"
         150088 "default SNMP community"
         150090 "RDP session"
+        150005 "SSH to the internet on port 443 (tunnel)"
+        150026 "web attack tool from the internet"
+        150027 "web attack tool from an internal host"
+        150028 "certutil download"
+        150044 "executable disguised as a PDF"
+        150071 "remote access tool (AnyDesk)"
+        150072 "tunnelling service (ngrok)"
+        150073 "file-sharing site (MEGA)"
+        150074 "cryptocurrency mining pool sign-in"
+        150094 "RDP password guessing"
+        150110 "DCSync from a host that is not a domain controller"
+        150113 "registry hive saved over remote registry"
+        150130 "coerced authentication (PetitPotam)"
+        150136 "LDAP password in clear"
+        150137 "SMB version 1 accepted"
+        150138 "rogue DHCP server"
+        150200 "ICS: Modbus write from the internet"
+        150201 "ICS: Modbus write to the internet"
+        150208 "ICS: device identification by an unapproved host"
+        150213 "ICS: Modbus write by an unapproved host"
+        150218 "ICS: DNP3 direct operate by an unapproved host"
+        150223 "ICS: Modbus listen-only and DNP3 cold restart by an unapproved host"
+        150242 "ICS: MQTT broker refused a sign-in"
+        150255 "ICS: DNP3 outstation reports a restart"
     )
 
     # Zeek raises the scan and tunnelling notices when its 5-minute counting
