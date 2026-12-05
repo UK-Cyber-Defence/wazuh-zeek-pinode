@@ -63,7 +63,19 @@ ZEEK_SHIP_REJECTED=no
 # scanners. Comma-separated CIDRs.
 ZEEK_SCAN_IGNORE=
 
-# Industrial control systems: an identical ICS operation (the same write,
+# Industrial control systems. Zeek's own Modbus, DNP3 and MQTT analysers
+# always feed ics_wazuh.log. "yes" also loads the CISA ICSNPP parsers for
+# BACnet, EtherNet/IP and CIP, S7comm and S7comm-plus, OPC UA, PROFINET IO,
+# GE SRTP, Omron FINS, ROC Plus, HART-IP, BSAP, GENISYS and C37.118
+# synchrophasors, and adds detail to Modbus and DNP3. Nothing is compiled
+# on the Pi: install.sh downloads a bundle built for this Zeek version,
+# operating system and architecture, and installs it only if its SHA-256 is
+# the one pinned in this repository (it needs HTTPS access to github.com, or
+# a bundle given with --ics-bundle). Zeek is then held at that version. Run
+# install.sh again after changing this.
+ZEEK_ICS=no
+
+# An identical ICS operation (the same write,
 # command or error between the same hosts) is reported once and then at
 # most once in this many minutes, with a count of the repeats.
 ZEEK_ICS_REPEAT_MINUTES=10

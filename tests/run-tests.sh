@@ -36,6 +36,13 @@
 #  manager image's platform where another one does work.
 #  Behind a TLS-inspecting proxy set BUILD_CA=/path/to/ca.pem; it is added to
 #  the test container's trust store only.
+#
+#  ICS_BUNDLE=/path/to/zeek-pinode-ics_<zeek>_<os>_<arch>.tar.gz runs the same
+#  test with ZEEK_ICS=yes and the ICS parsers installed from that bundle (one
+#  just built by tools/build-ics-bundle.sh for the same OS and architecture;
+#  its SHA-256 is read from the .sha256 file beside it). It then also checks
+#  that Zeek loaded the parsers, that the Modbus and DNP3 records now come
+#  from them, and that the health record says the parsers are on.
 # =============================================================================
 
 set -Eeuo pipefail
@@ -70,6 +77,14 @@ case "${OS}" in
     ubuntu) IMAGE="ubuntu:26.04" ;;
     debian) IMAGE="debian:trixie" ;;
 esac
+ICS_BUNDLE="${ICS_BUNDLE:-}"
+ICS_ARGS=""
+if [[ -n "${ICS_BUNDLE}" ]]; then
+    [[ -f "${ICS_BUNDLE}" && -f "${ICS_BUNDLE}.sha256" ]] || { echo "ICS_BUNDLE: ${ICS_BUNDLE} and its .sha256 file are needed" >&2; exit 2; }
+    ICS_SHA="$(cut -d' ' -f1 "${ICS_BUNDLE}.sha256")"
+    [[ "${ICS_SHA}" =~ ^[0-9a-f]{64}$ ]] || { echo "ICS_BUNDLE: ${ICS_BUNDLE}.sha256 holds no SHA-256" >&2; exit 2; }
+    ICS_ARGS="--ics-bundle /root/ics-bundle.tar.gz --ics-sha256 ${ICS_SHA}"
+fi
 
 log() { printf '%s [run-tests] %s\n' "$(date -u '+%H:%M:%SZ')" "$*" >&2; }
 node() { docker exec -i "${NODE}" "$@"; }
@@ -159,9 +174,14 @@ tar -C "$(dirname "${ROOT}")" --exclude=.git --exclude=tests/out -cf - "$(basena
     node bash -c 'mkdir -p /root/src && tar -C /root/src -xf -'
 
 node bash -c "cd /root/src/$(basename "${ROOT}") && ./install.sh" >/dev/null 2>&1 || true   # first run writes the example
-node bash -s "${PASS}" <<'EOS'
+if [[ -n "${ICS_BUNDLE}" ]]; then
+    docker cp "${ICS_BUNDLE}" "${NODE}:/root/ics-bundle.tar.gz"
+    log "ZEEK_ICS=yes with the parsers from $(basename "${ICS_BUNDLE}")"
+fi
+node bash -s "${PASS}" "${ICS_BUNDLE:+yes}" <<'EOS'
 set -euo pipefail
 cat > /etc/zeek-pinode/zeek-pinode.conf <<EOF
+ZEEK_ICS=${2:-no}
 ZEEK_INTERFACES=zp-cap0
 ZEEK_LOCAL_NETS=192.168.10.0/24
 ZEEK_SENSOR_NAME=zeek-pinode-test
@@ -180,9 +200,18 @@ EOF
 umask 077
 printf '%s\n' "$1" > /etc/zeek-pinode/wazuh-registration.pass
 EOS
-node bash -c "cd /root/src/$(basename "${ROOT}") && ./install.sh --no-start" > "${OUT}/install.log" 2>&1 ||
+node bash -c "cd /root/src/$(basename "${ROOT}") && ./install.sh --no-start ${ICS_ARGS}" > "${OUT}/install.log" 2>&1 ||
     { tail -n 30 "${OUT}/install.log" >&2; log "FAIL: install.sh"; exit 1; }
 log "install.sh completed ($(grep -c '\[install\]' "${OUT}/install.log") steps logged)"
+if [[ -n "${ICS_BUNDLE}" ]]; then
+    node /opt/zeek-pinode/bin/zeek-pinode-ics-install --check ||
+        { grep -i 'ics' "${OUT}/install.log" | tail -n 20 >&2; log "FAIL: install.sh did not install the ICS parsers"; exit 1; }
+    node bash -c 'apt-mark showhold | grep -q "^zeek-.*-core$"' || { log "FAIL: Zeek is not held at the parsers' version"; exit 1; }
+    # Counted from the installer's record: "zeek -N" lists only those parsers
+    # that are compiled plugins, which is fewer than are installed.
+    # shellcheck disable=SC2016  # a dpkg-query format, not a shell expansion
+    log "ICS parsers installed: $(node grep -c '^icsnpp-' /opt/zeek-pinode/ics-installed); Zeek held at $(node dpkg-query -W -f '${Version}' zeek-9.0-core)"
+fi
 
 # -------------------------------------------------- the units, by hand --
 log "starting Zeek and the agent as the units would"
@@ -229,6 +258,15 @@ python3 -I "${ROOT}/tests/gen-test-pcap.py" "${OUT}/test.pcap"
 tcpreplay -q -i zp-cap1 --mbps 5 "${OUT}/test.pcap" >/dev/null
 
 if (( NO_MANAGER )); then
+    # Without the ICS parsers the sensor words these two details itself. With
+    # them the details are the parsers' own wording, so only the operation
+    # is checked, and that the parsers' own logs were written.
+    MODBUS_LISTEN_ONLY='"ics_detail":"Force Listen Only Mode"'
+    DNP3_OPERATE='"ics_detail":"CROB index 3 Latch On"'
+    if [[ -n "${ICS_BUNDLE}" ]]; then
+        MODBUS_LISTEN_ONLY='"ics_operation":"DIAGNOSTICS"'
+        DNP3_OPERATE='"ics_operation":"DIRECT_OPERATE"'
+    fi
     # Zeek's own records, one per detection the rules use: log, text, what.
     EXPECTED=(
         conn_wazuh.log '"ukcd_reason":"rejected"' "rejected connections recorded"
@@ -264,9 +302,9 @@ if (( NO_MANAGER )); then
         ics_wazuh.log '"ics_operation":"WRITE_SINGLE_REGISTER"' "ICS: Modbus register write"
         ics_wazuh.log '"ics_direction":"inbound"' "ICS: operation from the internet"
         ics_wazuh.log '"ics_category":"discovery"' "ICS: device identification"
-        ics_wazuh.log '"ics_detail":"Force Listen Only Mode"' "ICS: Modbus forced listen-only"
+        ics_wazuh.log "${MODBUS_LISTEN_ONLY}" "ICS: Modbus forced listen-only"
         ics_wazuh.log '"ics_status":"ILLEGAL_FUNCTION"' "ICS: Modbus exception"
-        ics_wazuh.log '"ics_detail":"CROB index 3 Latch On"' "ICS: DNP3 direct operate"
+        ics_wazuh.log "${DNP3_OPERATE}" "ICS: DNP3 direct operate"
         ics_wazuh.log '"ics_operation":"COLD_RESTART"' "ICS: DNP3 cold restart"
         ics_wazuh.log '"ics_operation":"DEVICE_RESTART"' "ICS: DNP3 restart reported"
         ics_wazuh.log '"ics_category":"auth_failure"' "ICS: MQTT sign-in refused"
@@ -274,6 +312,12 @@ if (( NO_MANAGER )); then
         notice.log '"note":"UKCD::New_ICS_Peer"' "first sighting: new industrial peer"
         notice.log '"note":"UKCD::New_ICS_Operation"' "first sighting: new industrial operation"
     )
+    if [[ -n "${ICS_BUNDLE}" ]]; then
+        EXPECTED+=(
+            modbus_detailed.log '"func":"WRITE_SINGLE_REGISTER"' "ICS parsers: Modbus detail log written"
+            dnp3_control.log '"function_code":"DIRECT_OPERATE"' "ICS parsers: DNP3 control log written"
+        )
+    fi
     found() { node grep -qF -- "$2" "/opt/zeek/logs/current/$1" 2>/dev/null; }
 
     # Zeek raises the scan and tunnelling notices when its 5-minute counting
@@ -380,6 +424,20 @@ fi
 
 node tail -n 1 /opt/zeek/logs/zeek_health.log > "${OUT}/health.json"
 log "health line: $(cat "${OUT}/health.json")"
+ics_want="off"; [[ -n "${ICS_BUNDLE}" ]] && ics_want="on"
+if grep -qF "\"ics_parsers\":\"${ics_want}\"" "${OUT}/health.json"; then
+    printf '  PASS %-16s %s\n' "health" "ICS parsers reported as ${ics_want}"
+else
+    printf '  FAIL %-16s %s\n' "health" "ICS parsers reported as ${ics_want}"; fail=1
+fi
+if [[ -n "${ICS_BUNDLE}" ]]; then
+    # Zeek itself, as it runs, has the parsers' analysers and wrote no errors about them.
+    if node sh -c 'grep -q "@load packages" /opt/zeek/etc/zeek-pinode/ics-packages.zeek && ls /opt/zeek/logs/current/ | grep -Eq "^(modbus_detailed|dnp3_control)\.log$"'; then
+        printf '  PASS %-16s %s\n' "ics-parsers" "Zeek loaded the parsers and wrote their logs"
+    else
+        printf '  FAIL %-16s %s\n' "ics-parsers" "Zeek loaded the parsers and wrote their logs"; fail=1
+    fi
+fi
 
 # The first-seen command, against the database Zeek is using. The tests are
 # strings that fs_check evaluates, so their expansions are meant to be late.
@@ -409,6 +467,9 @@ diagnose() {
     node sh -c 'tail -n 5 /opt/zeek/logs/current/dhcp.log 2>/dev/null || echo "(no dhcp.log)"' >&2 || true
     log "diagnostics: DHCP connections, weird.log and capture loss"
     node sh -c 'grep -hE "\"id\.(orig|resp)_p\":6[78]," /opt/zeek/logs/current/conn.log | tail -n 6; tail -n 8 /opt/zeek/logs/current/weird.log 2>/dev/null; tail -n 2 /opt/zeek/logs/current/capture_loss.log 2>/dev/null' >&2 || true
+    log "diagnostics: ICS records and the logs Zeek wrote"
+    # shellcheck disable=SC2016  # expanded inside the container
+    node sh -c 'ls /opt/zeek/logs/current/; tail -n 25 /opt/zeek/logs/current/ics_wazuh.log 2>/dev/null; for f in modbus_detailed dnp3_control; do tail -n 4 "/opt/zeek/logs/current/$f.log" 2>/dev/null; done' >&2 || true
     log "diagnostics: Zeek reporter.log"
     node sh -c 'tail -n 10 /opt/zeek/logs/current/reporter.log 2>/dev/null' >&2 || true
     log "diagnostics: agent warnings and errors"

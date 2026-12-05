@@ -1,0 +1,535 @@
+#!/usr/bin/python3 -I
+"""
+UK Cyber Defence - Zeek Pi node: install the ICS protocol parsers.
+
+Usage:
+  zeek-pinode-ics-install                       fetch and install the pinned bundle
+  zeek-pinode-ics-install --bundle FILE         install a bundle already on the sensor
+  zeek-pinode-ics-install --bundle FILE --sha256 HEX
+  zeek-pinode-ics-install --check               are the parsers installed for this Zeek?
+                                                (exit 0 yes; 3 yes, but not the pinned
+                                                commits; 1 no, or built for another Zeek)
+  zeek-pinode-ics-install --has-bundle VERSION  is a bundle pinned for that Zeek version?
+  zeek-pinode-ics-install --remove              remove the parsers
+
+The CISA ICSNPP parsers (lib/ics-packages.conf) are not compiled on the Pi.
+They are built in CI into one bundle for each Zeek version, operating system
+and architecture, and lib/ics-bundles.conf pins the URL and SHA-256 of each
+bundle the installer may use. This command:
+
+  1. finds the bundle pinned for this sensor's Zeek version, operating
+     system and architecture, and downloads it over HTTPS (or takes --bundle
+     FILE, for a sensor with no internet access);
+  2. refuses it unless its SHA-256 is the pinned one. --sha256 states the
+     hash of a bundle that is not pinned, such as one just built in CI: the
+     operator then vouches for the file;
+  3. refuses any archive member outside the two parser directories, any
+     link that leaves them, and anything that is not a file, directory or
+     link; and refuses a bundle whose own record of what it holds differs
+     from lib/ics-packages.conf or from this sensor;
+  4. installs it, checks that Zeek lists the parsers and that their scripts
+     load, and puts back what was there before if either check fails.
+
+A parser built for one Zeek version stops another Zeek version starting, so
+--check passes only when the installed bundle was built for the Zeek that is
+installed; zeek-pinode-configure loads the parsers only then, and removes
+parsers built for another Zeek before Zeek starts.
+
+Run as root (--check and --has-bundle as anyone). Exit status: 0 done or
+installed, 1 not installed or refused, 2 no bundle is pinned for this sensor,
+3 (--check only) installed for this Zeek but at other commits than pinned.
+Standard library only; nothing in a bundle is executed by this command.
+"""
+import hashlib
+import os
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+ME = "zeek-pinode-ics-install"
+PREFIX = "/opt/zeek-pinode"
+ZEEK = "/opt/zeek/bin/zeek"
+PLUGINS = "/opt/zeek/lib/zeek/plugins/packages"
+SITE = "/opt/zeek/share/zeek/site/packages"
+RECORD = os.path.join(PREFIX, "ics-installed")
+STAGING = os.path.join(PREFIX, "ics-staging")
+# What was installed before, kept until the new parsers are known to load.
+# It must not sit beside them: Zeek loads every plugin under its plugin
+# directory, whatever the directory is called.
+PREVIOUS = os.path.join(PREFIX, "ics-previous")
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+MAX_DOWNLOAD = 300 * 1024 * 1024
+MAX_UNPACKED = 1024 * 1024 * 1024
+MAX_MEMBERS = 20000
+TIMEOUT = 60
+
+PACKAGE_RE = re.compile(r"^(icsnpp-[a-z0-9-]{1,40}) ([0-9a-f]{40})$")
+VERSION_RE = re.compile(r"^\d+\.\d+(\.\d+)?$")
+SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+URL_RE = re.compile(r"^https://github\.com/UK-Cyber-Defence/wazuh-zeek-pinode/releases/download/"
+                    r"[A-Za-z0-9._-]{1,80}/[A-Za-z0-9._-]{1,120}\.tar\.gz$")
+# The archive holds exactly these trees and these two files.
+TREES = {"plugins/packages": PLUGINS, "site/packages": SITE}
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "[%s]" % ME, msg, file=sys.stderr)
+
+
+def die(msg, code=1):
+    log("ERROR: " + msg)
+    sys.exit(code)
+
+
+def lib_file(name):
+    """The lib/ beside this script: /opt/zeek-pinode/lib once installed, or the
+    source tree's when install.sh asks before it has installed anything."""
+    return os.path.join(HERE, "..", "lib", name)
+
+
+def pinned_packages():
+    """[(name, commit)] from lib/ics-packages.conf."""
+    out = []
+    with open(lib_file("ics-packages.conf"), encoding="utf-8") as f:
+        for line in f:
+            fields = line.split()
+            if not fields or fields[0].startswith("#"):
+                continue
+            if (len(fields) != 3 or not PACKAGE_RE.match("%s %s" % (fields[0], fields[1]))
+                    or fields[2] != "https://github.com/cisagov/" + fields[0]):
+                die("malformed line in ics-packages.conf: " + line.strip())
+            out.append((fields[0], fields[1]))
+    if not out:
+        die("ics-packages.conf lists no parsers")
+    return out
+
+
+def pinned_bundles():
+    """[(zeek version, os, arch, sha256, url)] from lib/ics-bundles.conf."""
+    out = []
+    try:
+        with open(lib_file("ics-bundles.conf"), encoding="utf-8") as f:
+            for line in f:
+                fields = line.split()
+                if not fields or fields[0].startswith("#"):
+                    continue
+                if (len(fields) != 5 or not VERSION_RE.match(fields[0]) or not re.match(r"^[a-z]+-[0-9.]+$", fields[1])
+                        or fields[2] not in ("arm64", "amd64") or not SHA_RE.match(fields[3]) or not URL_RE.match(fields[4])):
+                    die("malformed line in ics-bundles.conf: " + line.strip())
+                out.append(tuple(fields))
+    except OSError:
+        pass
+    return out
+
+
+def zeek_version():
+    try:
+        out = subprocess.run([ZEEK, "--version"], capture_output=True, text=True, timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError):
+        die("cannot run %s --version: is Zeek installed?" % ZEEK)
+    m = re.search(r"version (\d+\.\d+(?:\.\d+)?)", out.stdout + out.stderr)
+    if not m:
+        die("cannot read the Zeek version from: " + (out.stdout + out.stderr).strip())
+    return m.group(1)
+
+
+def platform():
+    """(operating system, architecture) as the bundles name them."""
+    info = {}
+    with open("/etc/os-release", encoding="utf-8") as f:
+        for line in f:
+            if "=" in line:
+                k, v = line.rstrip("\n").split("=", 1)
+                info[k] = v.strip('"')
+    ident, version, like = info.get("ID", ""), info.get("VERSION_ID", ""), info.get("ID_LIKE", "")
+    if ident == "ubuntu":
+        system = "ubuntu-" + version
+    elif ident in ("debian", "raspbian") or "debian" in like.split():
+        system = "debian-" + version.split(".")[0]
+    else:
+        system = "%s-%s" % (ident or "unknown", version or "0")
+    try:
+        arch = subprocess.run(["dpkg", "--print-architecture"], capture_output=True, text=True, timeout=30,
+                              check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        arch = {"aarch64": "arm64", "x86_64": "amd64"}.get(os.uname().machine, os.uname().machine)
+    return system, arch
+
+
+def read_record():
+    """({"zeek":..., "os":..., "arch":..., "sha256":...}, [(name, commit)]) or (None, [])."""
+    header, packages = None, []
+    try:
+        with open(RECORD, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                m = re.match(r"^# bundle zeek=(\S+) os=(\S+) arch=(\S+) sha256=([0-9a-f]{64})$", line)
+                if m:
+                    header = dict(zip(("zeek", "os", "arch", "sha256"), m.groups()))
+                elif PACKAGE_RE.match(line):
+                    packages.append(tuple(line.split()))
+    except OSError:
+        return None, []
+    return header, packages
+
+
+OK, UNUSABLE, OUTDATED = 0, 1, 3
+
+
+def check(quiet=False):
+    """OK when every pinned parser is installed, built for the Zeek that is
+    installed; OUTDATED when parsers built for this Zeek are installed, but
+    not the pinned set; UNUSABLE otherwise."""
+    def say(msg):
+        if not quiet:
+            log(msg)
+    header, packages = read_record()
+    if header is None:
+        say("no ICS parsers are installed (%s is missing)" % RECORD)
+        return UNUSABLE
+    version = zeek_version()
+    if header["zeek"] != version:
+        say("the ICS parsers were built for Zeek %s, but Zeek %s is installed" % (header["zeek"], version))
+        return UNUSABLE
+    if not packages or not os.path.isdir(PLUGINS) or not os.path.isdir(SITE):
+        say("the ICS parsers are incomplete under %s or %s" % (PLUGINS, SITE))
+        return UNUSABLE
+    for name, _ in packages:
+        if not os.path.isdir(os.path.join(SITE, name)):
+            say("%s is recorded as installed, but %s is missing" % (name, os.path.join(SITE, name)))
+            return UNUSABLE
+    if sorted(packages) != sorted(pinned_packages()):
+        say("the ICS parsers installed are built for Zeek %s, but are not the pinned set "
+            "(lib/ics-packages.conf): run %s to bring them up to date" % (version, ME))
+        return OUTDATED
+    say("all ICS parsers are installed at their pinned commits, built for Zeek %s" % version)
+    return OK
+
+
+class HttpsOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            raise urllib.error.URLError("refusing a redirect away from HTTPS: " + newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download(url, dest):
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    opener = urllib.request.build_opener(HttpsOnly(), urllib.request.HTTPSHandler(context=ctx))
+    req = urllib.request.Request(url, headers={"User-Agent": ME})
+    size = 0
+    try:
+        with opener.open(req, timeout=TIMEOUT) as resp, open(dest, "wb") as out:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_DOWNLOAD:
+                    die("the bundle is larger than %d MB; refusing it" % (MAX_DOWNLOAD // 1024 // 1024))
+                out.write(chunk)
+    except (urllib.error.URLError, OSError, ssl.SSLError) as exc:
+        die("could not download %s: %s" % (url, exc))
+    return size
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def tree_of(name):
+    """The tree a member belongs to and its path inside it, or (None, None)."""
+    for tree in TREES:
+        if name == tree:
+            return tree, ""
+        if name.startswith(tree + "/"):
+            return tree, name[len(tree) + 1:]
+    return None, None
+
+
+def validated_members(tar):
+    """The archive's members, each checked. Raises ValueError on the first that is not acceptable."""
+    members, total, names = [], 0, set()
+    for m in tar:
+        if len(members) >= MAX_MEMBERS:
+            raise ValueError("more than %d members" % MAX_MEMBERS)
+        name = m.name[2:] if m.name.startswith("./") else m.name
+        name = name.rstrip("/")
+        if name in ("", "."):
+            continue
+        if name.startswith("/") or "\\" in name or any(p in ("", ".", "..") for p in name.split("/")):
+            raise ValueError("unsafe path: %r" % m.name)
+        if name in names:
+            raise ValueError("repeated member: %r" % m.name)
+        names.add(name)
+        if name in ("MANIFEST", "ics-installed"):
+            if not m.isfile() or m.size > 65536:
+                raise ValueError("%s is not a small regular file" % name)
+        elif name in ("plugins", "site"):
+            if not m.isdir():
+                raise ValueError("%s is not a directory" % name)
+        else:
+            tree, inner = tree_of(name)
+            if tree is None:
+                raise ValueError("member outside the parser directories: %r" % m.name)
+            if m.issym():
+                target = m.linkname
+                if target.startswith("/") or "\\" in target:
+                    raise ValueError("link %r points outside the bundle" % m.name)
+                # Where the link lands, relative to the top of its tree.
+                parts = inner.split("/")[:-1]
+                for p in target.split("/"):
+                    if p in ("", "."):
+                        continue
+                    if p == "..":
+                        if not parts:
+                            raise ValueError("link %r points outside its directory tree" % m.name)
+                        parts.pop()
+                    else:
+                        parts.append(p)
+            elif not (m.isfile() or m.isdir()):
+                raise ValueError("%r is not a file, directory or link" % m.name)
+        if m.isfile():
+            total += m.size
+            if total > MAX_UNPACKED:
+                raise ValueError("unpacks to more than %d MB" % (MAX_UNPACKED // 1024 // 1024))
+        members.append((name, m))
+    return members
+
+
+def unpack(bundle, version, system, arch):
+    """Check the bundle and unpack it into STAGING. Returns its package list."""
+    try:
+        tar = tarfile.open(bundle, "r:gz")
+    except (tarfile.TarError, OSError) as exc:
+        die("the bundle is not a gzip-compressed tar archive: %s" % exc)
+    with tar:
+        try:
+            members = validated_members(tar)
+        except (ValueError, tarfile.TarError) as exc:
+            die("refusing the bundle: %s" % exc)
+        byname = dict(members)
+        for needed in ("MANIFEST", "ics-installed", "plugins/packages", "site/packages"):
+            if needed not in byname:
+                die("refusing the bundle: it has no %s" % needed)
+
+        manifest = {}
+        for line in tar.extractfile(byname["MANIFEST"]).read().decode("utf-8", "replace").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                manifest[k.strip()] = v.strip()
+        for key, want in (("zeek_version", version), ("os", system), ("arch", arch)):
+            if manifest.get(key) != want:
+                die("refusing the bundle: it was built for %s %s, and this sensor has %s"
+                    % (key.replace("_", " "), manifest.get(key, "(not stated)"), want))
+
+        packages = []
+        for line in tar.extractfile(byname["ics-installed"]).read().decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                if not PACKAGE_RE.match(line):
+                    die("refusing the bundle: malformed line in its ics-installed: " + line)
+                packages.append(tuple(line.split()))
+        if sorted(packages) != sorted(pinned_packages()):
+            die("refusing the bundle: the parsers it holds are not those pinned in ics-packages.conf")
+
+        shutil.rmtree(STAGING, ignore_errors=True)
+        os.makedirs(STAGING, mode=0o700)
+        for name, m in members:
+            if name in ("MANIFEST", "ics-installed", "plugins", "site"):
+                continue
+            dest = os.path.join(STAGING, name)
+            if m.isdir():
+                os.makedirs(dest, mode=0o755, exist_ok=True)
+            elif m.issym():
+                os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
+                os.symlink(m.linkname, dest)
+            else:
+                os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
+                with tar.extractfile(m) as src, open(dest, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                # No setuid, setgid or write bits beyond root's.
+                os.chmod(dest, 0o755 if m.mode & 0o111 else 0o644)
+    # Directories the archive did not list themselves.
+    for root, dirs, _ in os.walk(STAGING):
+        for d in dirs:
+            path = os.path.join(root, d)
+            if not os.path.islink(path):
+                os.chmod(path, 0o755)
+    return packages
+
+
+def zeek_loads():
+    """True when Zeek lists the parsers and their scripts load."""
+    env = {"PATH": "/opt/zeek/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+    try:
+        listed = subprocess.run([ZEEK, "-N"], capture_output=True, text=True, timeout=300, env=env)
+        if listed.returncode != 0 or "ICSNPP" not in listed.stdout:
+            log("Zeek does not list the ICSNPP plugins: " + (listed.stderr.strip().splitlines() or ["(no message)"])[-1])
+            return False
+        parsed = subprocess.run([ZEEK, "-a", "packages"], capture_output=True, text=True, timeout=600, env=env)
+        if parsed.returncode != 0:
+            log("the parser scripts do not load: " + (parsed.stderr.strip().splitlines() or ["(no message)"])[-1])
+            return False
+    except (OSError, subprocess.SubprocessError) as exc:
+        log("could not run Zeek: %s" % exc)
+        return False
+    return True
+
+
+def swap_in():
+    """Move the staged trees into place, keeping what was there under PREVIOUS."""
+    shutil.rmtree(PREVIOUS, ignore_errors=True)
+    os.makedirs(PREVIOUS, mode=0o700)
+    for tree, dest in TREES.items():
+        if os.path.lexists(dest):
+            shutil.move(dest, os.path.join(PREVIOUS, tree.split("/")[0]))
+        os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
+        shutil.move(os.path.join(STAGING, tree), dest)
+
+
+def roll_back():
+    for tree, dest in TREES.items():
+        shutil.rmtree(dest, ignore_errors=True)
+        kept = os.path.join(PREVIOUS, tree.split("/")[0])
+        if os.path.lexists(kept):
+            shutil.move(kept, dest)
+
+
+def tidy():
+    shutil.rmtree(PREVIOUS, ignore_errors=True)
+    shutil.rmtree(STAGING, ignore_errors=True)
+
+
+def remove():
+    for dest in TREES.values():
+        shutil.rmtree(dest, ignore_errors=True)
+    tidy()
+    try:
+        os.unlink(RECORD)
+    except FileNotFoundError:
+        pass
+
+
+def install(bundle, stated_sha):
+    version = zeek_version()
+    system, arch = platform()
+    pins = [p for p in pinned_bundles() if p[:3] == (version, system, arch)]
+
+    # Nothing to do when what is installed is what would be installed: the
+    # pinned bundle (or, with none pinned, whatever is installed and sound),
+    # or the very file given.
+    if check(quiet=True) == OK:
+        installed = read_record()[0]["sha256"]
+        if bundle is None:
+            same = not pins or any(p[3] == installed for p in pins)
+        else:
+            same = sha256_of(bundle) == installed
+        if same:
+            log("the ICS parsers are already installed for Zeek %s" % version)
+            return 0
+
+    workdir = tempfile.mkdtemp(prefix="ics-bundle-", dir=PREFIX if os.path.isdir(PREFIX) else None)
+    os.chmod(workdir, 0o700)
+    try:
+        if bundle is None:
+            if not pins:
+                log("no ICS parser bundle is pinned for Zeek %s on %s %s (lib/ics-bundles.conf)" % (version, system, arch))
+                log("the bundles are built and pinned in the repository shortly after each Zeek release; "
+                    "update the repository and run this again, or install a bundle by hand with --bundle")
+                return 2
+            _, _, _, want, url = pins[-1]
+            bundle = os.path.join(workdir, "bundle.tar.gz")
+            log("downloading %s" % url)
+            log("downloaded %d bytes" % download(url, bundle))
+            allowed = {want}
+        elif stated_sha is not None:
+            allowed = {stated_sha}
+        else:
+            allowed = {p[3] for p in pins}
+            if not allowed:
+                die("no bundle is pinned for Zeek %s on %s %s; state the file's hash with --sha256 if you vouch for it"
+                    % (version, system, arch), 2)
+
+        got = sha256_of(bundle)
+        if got not in allowed:
+            die("refusing the bundle: its SHA-256 is %s, which is not the expected %s" % (got, " or ".join(sorted(allowed))))
+        log("SHA-256 matches (%s)" % got)
+
+        packages = unpack(bundle, version, system, arch)
+        swap_in()
+        if not zeek_loads():
+            roll_back()
+            tidy()
+            die("the parsers in the bundle do not load in Zeek %s; what was installed before has been put back" % version)
+
+        fd, tmp = tempfile.mkstemp(dir=PREFIX)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("# Written by %s. Do not edit.\n" % ME)
+            f.write("# bundle zeek=%s os=%s arch=%s sha256=%s\n" % (version, system, arch, got))
+            for name, commit in sorted(packages):
+                f.write("%s %s\n" % (name, commit))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, RECORD)
+        tidy()
+        log("ICS parsers installed for Zeek %s: %d" % (version, len(packages)))
+        return 0
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if argv == ["--check"]:
+        return check()
+    if len(argv) == 2 and argv[0] == "--has-bundle":
+        if not VERSION_RE.match(argv[1]):
+            die("'%s' is not a Zeek version" % argv[1])
+        system, arch = platform()
+        return 0 if any(p[:3] == (argv[1], system, arch) for p in pinned_bundles()) else 2
+
+    bundle, sha, do_remove = None, None, False
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a == "--bundle" and args:
+            bundle = args.pop(0)
+        elif a == "--sha256" and args:
+            sha = args.pop(0).lower()
+        elif a == "--remove":
+            do_remove = True
+        else:
+            die("unknown or incomplete option: %s (see --help)" % a)
+    if sha is not None and (bundle is None or not SHA_RE.match(sha)):
+        die("--sha256 takes 64 hexadecimal characters and needs --bundle")
+    if do_remove and (bundle or sha):
+        die("--remove takes no other option")
+    if bundle is not None and not os.path.isfile(bundle):
+        die("no such file: %s" % bundle)
+    if os.geteuid() != 0:
+        die("run as root")
+    os.umask(0o022)
+    if do_remove:
+        remove()
+        log("ICS parsers removed")
+        return 0
+    return install(bundle, sha)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
