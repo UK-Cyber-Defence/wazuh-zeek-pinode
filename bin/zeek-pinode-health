@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  UK Cyber Defence - Zeek Pi node: health check
+# -----------------------------------------------------------------------------
+#  Usage : zeek-pinode-health [--status]
+#
+#  Checks the sensor and appends one JSON line to
+#  /opt/zeek/logs/zeek_health.log for the Wazuh agent:
+#
+#    {"ts":"...","_path":"zeek_health","_sensor":"...","_client":"...",
+#     "health":"ok|degraded|down","nodes_running":1,"nodes_total":1,
+#     "crashed":"","disk_used_pct":41,"cpu_temp_c":52,"throttled":"0x0",
+#     "clock_synced":"yes","message":"..."}
+#
+#  down      a Zeek process is not running (Zeek is restarted)
+#  degraded  the log disk is 90% full, the CPU is at or above PI_TEMP_WARN_C,
+#            the Pi is under-voltage or throttled now, or the clock is not
+#            synchronised (a Pi has no battery clock unless one is fitted,
+#            so a bad clock means bad timestamps)
+#
+#  The result key is "health", not "status", which Wazuh reserves.
+#  --status runs no checks and prints the latest result.
+#
+#  Exit status: 0 healthy, 1 degraded, 2 down. Run as the zeek user.
+# =============================================================================
+
+set -Eeuo pipefail
+IFS=$'\n\t'
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+declare -rx SCRIPT_NAME="zeek-pinode-health"
+
+# shellcheck source=../lib/common.sh
+source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/../lib/common.sh"
+
+readonly DISK_WARN_PCT=90
+readonly HEALTH_LOG_MAX_BYTES=$((5 * 1024 * 1024))
+readonly THERMAL="/sys/class/thermal/thermal_zone0/temp"
+
+if [[ "${1:-}" == "--status" ]]; then
+    [[ -s "${HEALTH_LOG}" ]] || { echo "no health result yet"; exit 2; }
+    tail -n 1 -- "${HEALTH_LOG}"
+    exit 0
+fi
+
+load_config
+
+json_escape() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '%s' "${s//[$'\t\n\r']/ }"; }
+
+# ------------------------------------------------------------------- Zeek --
+status_out="$("${ZEEK_PREFIX}/bin/zeekctl" status 2>&1 || true)"
+# Lines: Name Type Host Status Pid Started
+readonly TYPES='^(standalone|logger|manager|proxy|worker)$'
+total="$(awk -v t="${TYPES}" 'NR > 1 && NF >= 4 && $2 ~ t' <<< "${status_out}" | wc -l)"
+running="$(awk -v t="${TYPES}" 'NR > 1 && NF >= 4 && $2 ~ t && $4 == "running"' <<< "${status_out}" | wc -l)"
+crashed="$(awk -v t="${TYPES}" 'NR > 1 && NF >= 4 && $2 ~ t && $4 != "running" {print $1}' <<< "${status_out}" | paste -sd, -)"
+
+# --------------------------------------------------------------- hardware --
+disk_pct="$(df -P -- "${ZEEK_PREFIX}/logs" 2>/dev/null | awk 'NR == 2 {gsub("%", "", $5); print $5}')"
+[[ "${disk_pct}" =~ ^[0-9]+$ ]] || disk_pct=0
+
+temp_c=0; temp_text=""
+if [[ -r "${THERMAL}" ]]; then
+    t="$(cat -- "${THERMAL}" 2>/dev/null || echo 0)"
+    if [[ "${t}" =~ ^[0-9]+$ ]]; then temp_c=$(( t / 1000 )); temp_text=", CPU ${temp_c}C"; fi
+fi
+
+# Firmware throttle flags: bit 0 under-voltage now, 1 frequency capped now,
+# 2 throttled now, 3 soft temperature limit now; bits 16-19 the same "since
+# boot". Only the current bits make the sensor degraded.
+# The firmware file's path differs between models (soc on a Pi 4,
+# soc@107c000000 on a Pi 5). Without it, the rpi_volt sensor still reports
+# under-voltage.
+throttled="unknown"; throttled_now=0
+for f in /sys/devices/platform/soc*/soc*:firmware/get_throttled; do
+    [[ -r "${f}" ]] || continue
+    v="$(cat -- "${f}" 2>/dev/null || true)"
+    if [[ "${v}" =~ ^(0x)?[0-9a-fA-F]+$ ]]; then
+        throttled="$(printf '0x%x' "$(( 16#${v#0x} ))")"
+        (( (16#${v#0x}) & 0xF )) && throttled_now=1
+    fi
+    break
+done
+if [[ "${throttled}" == unknown ]]; then
+    for h in /sys/class/hwmon/hwmon*; do
+        [[ "$(cat -- "${h}/name" 2>/dev/null || true)" == rpi_volt ]] || continue
+        if [[ "$(cat -- "${h}/in0_lcrit_alarm" 2>/dev/null || echo 0)" == 1 ]]; then
+            throttled="under-voltage"; throttled_now=1
+        else
+            throttled="0x0"
+        fi
+        break
+    done
+fi
+
+clock="unknown"
+if command -v timedatectl >/dev/null; then
+    case "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)" in
+        yes) clock="yes" ;;
+        no)  clock="no" ;;
+    esac
+fi
+
+# ----------------------------------------------------------------- result --
+health="ok"; rc=0; message="Zeek running (${total} process(es))${temp_text}"
+problems=()
+(( disk_pct >= DISK_WARN_PCT )) && problems+=("log disk ${disk_pct}% full")
+(( temp_c >= CFG[PI_TEMP_WARN_C] )) && problems+=("CPU at ${temp_c}C")
+(( throttled_now )) && problems+=("under-voltage or throttled (${throttled}): check the power supply and cooling")
+[[ "${clock}" == no ]] && problems+=("clock not synchronised")
+if (( ${#problems[@]} )); then
+    health="degraded"; rc=1
+    message="$(IFS=';'; printf '%s' "${problems[*]}")"
+    message="${message//;/; }"
+fi
+if (( total == 0 )); then
+    health="down"; rc=2; message="zeekctl reports no Zeek processes: Zeek is not running"
+elif (( running < total )); then
+    health="down"; rc=2; message="${running} of ${total} Zeek processes running; not running: ${crashed}"
+fi
+
+line="$(printf '{"ts":"%s","_path":"zeek_health","_sensor":"%s",%s"health":"%s","nodes_running":%d,"nodes_total":%d,"crashed":"%s","disk_used_pct":%d,"cpu_temp_c":%d,"throttled":"%s","clock_synced":"%s","message":"%s"}' \
+    "$(ts)" "$(json_escape "${CFG[ZEEK_SENSOR_NAME]}")" \
+    "${CFG[ZEEK_CLIENT]:+\"_client\":\"$(json_escape "${CFG[ZEEK_CLIENT]}")\",}" \
+    "${health}" "${running}" "${total}" "$(json_escape "${crashed}")" "${disk_pct}" "${temp_c}" \
+    "${throttled}" "${clock}" "$(json_escape "${message}")")"
+
+# Keep the file small: the agent tolerates truncation.
+if [[ -f "${HEALTH_LOG}" ]] && (( $(stat -c '%s' -- "${HEALTH_LOG}") > HEALTH_LOG_MAX_BYTES )); then
+    : > "${HEALTH_LOG}"
+fi
+printf '%s\n' "${line}" >> "${HEALTH_LOG}"
+exit "${rc}"

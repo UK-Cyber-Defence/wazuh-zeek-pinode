@@ -1,0 +1,36 @@
+# =============================================================================
+#  UK Cyber Defence - Zeek Pi node: example management interface (Ubuntu)
+# -----------------------------------------------------------------------------
+#  Ubuntu Server configures the network with netplan. Its image sets up only
+#  the built-in port (eth0), which this sensor uses for capture, so the
+#  management interface needs a file of its own. Raspberry Pi OS uses
+#  NetworkManager instead and does not need this file.
+#
+#  1. Find the USB Ethernet adapter's name:   ip -br link   (for example
+#     enx00e04c680001; USB adapters are named after their MAC address)
+#  2. Copy this file:  sudo install -m 0600 config/netplan-management-example.yaml \
+#                          /etc/netplan/60-zeek-pinode-management.yaml
+#  3. Replace enx00e04c680001 below with your adapter's name, and choose DHCP
+#     or a fixed address.
+#  4. Check and apply:  sudo netplan try    (it rolls back if you lose access)
+#
+#  Wi-Fi management instead: set the Wi-Fi network in Raspberry Pi Imager
+#  when you write the card, and leave this file out.
+# =============================================================================
+network:
+  version: 2
+  ethernets:
+    management:
+      match:
+        name: enx00e04c680001
+      set-name: mgmt0
+      # Either DHCP ...
+      dhcp4: true
+      dhcp6: false
+      # ... or a fixed address (remove dhcp4 above):
+      # addresses: [192.168.1.50/24]
+      # routes:
+      #   - to: default
+      #     via: 192.168.1.1
+      # nameservers:
+      #   addresses: [192.168.1.1]

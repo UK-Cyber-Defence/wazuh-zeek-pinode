@@ -1,0 +1,11 @@
+# Test output and checkouts
+tests/out/
+wazuh-ruleset/
+*.pcap
+# Local secrets
+*.pass
+# Editor and manual backups
+*.bak
+*.orig
+*~
+__pycache__/

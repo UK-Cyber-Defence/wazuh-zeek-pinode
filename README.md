@@ -1,0 +1,413 @@
+# Wazuh Zeek Pi Node — UK Cyber Defence
+
+A network sensor built on a Raspberry Pi. It watches a network with [Zeek](https://zeek.org/) and reports what it finds to UK Cyber Defence's Wazuh managers, where the Zeek rules in the public ruleset, [UK-Cyber-Defence/wazuh](https://github.com/UK-Cyber-Defence/wazuh), turn it into alerts in Pulse. It is the Raspberry Pi edition of [UK-Cyber-Defence/wazuh-zeek-node](https://github.com/UK-Cyber-Defence/wazuh-zeek-node): the same Zeek scripts, the same logs and the same rules, installed directly on the Pi with no containers, and tuned for a small, low-power, unattended device.
+
+A Pi node suits places where a server would be out of proportion: a branch office, a small business, a vessel, a site office or a single internet link. It sits on a switch's mirror port, takes no address on the network it watches, and needs nothing from that network but the copy of its traffic.
+
+This guide takes you from an unopened Raspberry Pi to a sensor whose alerts you have seen arrive in Wazuh. Work through the sections in order the first time.
+
+## Contents
+
+1. [What you need](#1-what-you-need)
+2. [How the sensor is connected](#2-how-the-sensor-is-connected)
+3. [Write the operating system](#3-write-the-operating-system)
+4. [First boot and updates](#4-first-boot-and-updates)
+5. [Set up the management connection](#5-set-up-the-management-connection)
+6. [Mirror the traffic to the Pi](#6-mirror-the-traffic-to-the-pi)
+7. [Prepare the Wazuh side](#7-prepare-the-wazuh-side)
+8. [Install the sensor](#8-install-the-sensor)
+9. [Check that it works](#9-check-that-it-works)
+10. [Day-to-day operation](#10-day-to-day-operation)
+11. [Configuration reference](#11-configuration-reference)
+12. [What the sensor sends and detects](#12-what-the-sensor-sends-and-detects)
+13. [Health checks and Pi-specific alerts](#13-health-checks-and-pi-specific-alerts)
+14. [Security](#14-security)
+15. [Troubleshooting](#15-troubleshooting)
+16. [Removing the sensor](#16-removing-the-sensor)
+17. [Testing and development](#17-testing-and-development)
+18. [Licence](#18-licence)
+
+## 1. What you need
+
+| Item | Recommendation | Why |
+|---|---|---|
+| Raspberry Pi | Raspberry Pi 5 with 8 GB (Pi 5 with 4 GB, or Pi 4 with 4 GB, for quieter networks; 2 GB is the minimum) | Zeek needs memory and a fast core; the Pi 5 has roughly twice the Pi 4's speed. |
+| Power supply | The official Raspberry Pi supply: 27 W USB-C for a Pi 5, 15 W USB-C for a Pi 4 | An under-powered Pi slows itself down and drops packets. The sensor reports under-voltage to Wazuh. |
+| Cooling | The official Active Cooler (Pi 5) or a case with a fan or a passive heatsink case (Pi 4) | A Pi slows itself down at 80 °C; Zeek keeps one core busy all the time. |
+| Storage | An NVMe SSD on an M.2 HAT+ (Pi 5), or a USB 3 SSD (Pi 4 or 5), of 128 GB or more | Zeek writes all the time. A microSD card works for a trial but wears out; an SSD is faster and lasts. |
+| Management connection | A USB 3 Gigabit Ethernet adapter, or the Pi's Wi-Fi | The built-in Ethernet port becomes the capture port, so the Pi needs a second way onto the network for management and for reporting to Wazuh. |
+| Traffic source | A managed switch with port mirroring (SPAN), or a network TAP | Copies the traffic to be watched to the Pi's capture port. |
+| Cables and case | Two network cables; a case that fits the cooler and HAT | |
+| Another computer | With [Raspberry Pi Imager](https://www.raspberrypi.com/software/) and an SSH client | To write the operating system and manage the Pi. |
+
+The sensor runs on a 64-bit operating system only: **Raspberry Pi OS Lite (64-bit)**, based on Debian 13 "trixie", or **Ubuntu Server 26.04 LTS (64-bit)**. Both are tested; choose whichever your team already maintains. The 32-bit editions are refused.
+
+As a starting point, a Pi 4 suits sustained traffic up to about 100 Mbit/s and a Pi 5 up to about 250 Mbit/s with the default settings. These are planning figures, not limits: the sensor measures its own packet loss and raises an alert in Wazuh (rule 150115) if it cannot keep up, which is the figure to trust for a particular network.
+
+## 2. How the sensor is connected
+
+```
+                         ┌──────────────── Raspberry Pi ────────────────┐
+   switch mirror port ──►│ eth0  (capture: no address, promiscuous)     │
+   or network TAP        │                                               │
+                         │ Zeek 9.0 ──► JSON logs ──► Wazuh agent ──────┼──► management network
+   management network ◄──│ USB Ethernet or Wi-Fi (address, default route)│      │
+                         └───────────────────────────────────────────────┘      ▼
+                                                     Wazuh managers (1514/tcp, 1515/tcp)
+                                                     via xdr.hedsec.cyber-defence.io
+```
+
+The built-in Ethernet port (`eth0`) receives the mirrored traffic and never has an address, so nothing on the watched network can reach the sensor through it. The management connection (a USB Ethernet adapter or Wi-Fi) carries everything else. From the management connection the Pi needs to reach the following:
+
+| Destination | Port | Purpose |
+|---|---|---|
+| Wazuh managers (`xdr.hedsec.cyber-defence.io` by default) | 1514/tcp, 1515/tcp | Sending events; enrolling the agent (once). |
+| `download.opensuse.org` | 443/tcp | Zeek packages (installation and updates). |
+| `packages.wazuh.com` | 443/tcp | Wazuh agent package (installation and upgrades). |
+| `raw.githubusercontent.com`, `github.com` | 443/tcp | The threat intelligence lists (daily) and this repository. |
+| The operating system's mirrors (`deb.debian.org` and `archive.raspberrypi.com`, or `ports.ubuntu.com`) | 80/tcp, 443/tcp | Operating system updates. |
+| A time server (the operating system's default, or your own) | 123/udp | Network time; most Pis have no battery clock. |
+
+## 3. Write the operating system
+
+If the Pi will boot from an NVMe or USB SSD, connect the SSD to your computer with a USB adapter and write the image to it directly. A Pi 5 with current firmware and no microSD card inserted boots from NVMe without further setting.
+
+1. Start Raspberry Pi Imager. Choose your Pi model, then the operating system: *Raspberry Pi OS (other) → Raspberry Pi OS Lite (64-bit)*, or *Other general-purpose OS → Ubuntu → Ubuntu Server 26.04 LTS (64-bit)*. Choose the SSD or card as the storage.
+2. When Imager offers to customise the operating system, accept and set:
+   - **Hostname**: the sensor's name, for example `zeek-baktil-01`. It becomes the Wazuh agent name.
+   - **Username and password**: an administrator account (not `pi`), with a strong password.
+   - **Wireless LAN**: only if Wi-Fi will be the management connection. Set the wireless country.
+   - **Locale settings**: time zone `Etc/UTC`.
+   - **SSH**: enabled, with **public-key authentication only**; paste your public key.
+3. Write the image and fit the storage to the Pi.
+
+## 4. First boot and updates
+
+For the first boot, connect the Pi to a network on which it can get an address: through the USB adapter or Wi-Fi if you already can, otherwise through `eth0` for now (step 5 moves management off `eth0`). Power it on, find its address from your DHCP server, and log in:
+
+```bash
+ssh <admin-user>@<pi-address>
+```
+
+Bring the system up to date and, on Raspberry Pi OS, update the Pi's firmware, then restart:
+
+```bash
+sudo apt update && sudo apt full-upgrade -y
+sudo rpi-eeprom-update -a        # Raspberry Pi OS only; not needed on Ubuntu
+sudo reboot
+```
+
+## 5. Set up the management connection
+
+The installer refuses to use `eth0` for capture while it is the Pi's route to the network, because it would cut you off. Set up the management connection first.
+
+**Wi-Fi.** If you set Wi-Fi in Imager, it is already the management connection once `eth0` is unplugged. Check with `ip -br addr` that `wlan0` has an address.
+
+**USB Ethernet on Raspberry Pi OS.** Plug in the adapter and connect it to the management network. NetworkManager configures it automatically. `ip -br addr` shows it (usually as `eth1`) with an address.
+
+**USB Ethernet on Ubuntu Server.** Ubuntu configures only `eth0` out of the box. Plug in the adapter, find its name (it starts `enx`) with `ip -br link`, and give it a configuration using the example in this repository:
+
+```bash
+sudo apt install -y git
+git clone https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode.git
+cd wazuh-zeek-pinode
+sudo install -m 0600 config/netplan-management-example.yaml /etc/netplan/60-zeek-pinode-management.yaml
+sudo nano /etc/netplan/60-zeek-pinode-management.yaml     # put in your adapter's name
+sudo netplan try                                           # keeps the change only if you confirm it
+```
+
+The example renames the adapter to `mgmt0`. Then reconnect over SSH using the management connection's address, and unplug the cable from `eth0`. Confirm that the default route now uses the management interface:
+
+```bash
+ip route show default            # must not mention eth0
+```
+
+## 6. Mirror the traffic to the Pi
+
+Connect `eth0` to the switch port that receives the mirrored traffic, or to the monitor port of a TAP. On the switch, mirror the port that carries the traffic you want to watch (normally the uplink to the firewall or router, which sees everything entering and leaving the site) to the Pi's port, in both directions. The commands depend on the switch; on a Cisco IOS switch, for example:
+
+```
+monitor session 1 source interface GigabitEthernet1/0/1 both
+monitor session 1 destination interface GigabitEthernet1/0/24
+```
+
+On UniFi, Aruba, HPE, Netgear and most other managed switches the setting is called *Port Mirroring* or *Monitor Port* in the web interface. Mirror no more traffic than the Pi can analyse: one uplink rather than the whole switch.
+
+## 7. Prepare the Wazuh side
+
+You need three things from the SOC before installing:
+
+1. **The enrolment password** for the Wazuh managers. Do not put it in email or tickets; copy it straight into the file in step 8.
+2. **The client short code** as stored in Pulse (for example `BAKTIL`). It is added to every record and decides the agent group.
+3. **The agent group** `Linux_<code>` must exist on the managers, or enrolment fails. On the Wazuh master node: `sudo /var/ossec/bin/agent_groups -a -g Linux_BAKTIL -q`.
+
+The managers must also have the Zeek rules (`rules/132700-zeek.xml` and `rules/150000-zeek_sensor.xml`) deployed from the ruleset repository, with its two seed lists `zeek-approved-inbound-hosts` and `zeek-domain-controllers` declared. The ruleset's README describes this.
+
+## 8. Install the sensor
+
+On the Pi, as your administrator account:
+
+```bash
+sudo apt install -y git
+git clone https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode.git   # skip if you cloned it in step 5
+cd wazuh-zeek-pinode
+sudo ./install.sh
+```
+
+The first run checks the Pi, installs an example configuration at `/etc/zeek-pinode/zeek-pinode.conf`, and stops so that you can fill it in. Edit it:
+
+```bash
+sudo nano /etc/zeek-pinode/zeek-pinode.conf
+```
+
+At minimum set `ZEEK_INTERFACES` (normally `eth0`), `ZEEK_LOCAL_NETS` (the client's internal address ranges, which Zeek uses to tell inbound from outbound traffic) and `ZEEK_CLIENT` (the short code). Every setting is explained in the file and in [section 11](#11-configuration-reference). Then store the enrolment password, readable by root alone, without echoing it to the screen or the shell history:
+
+```bash
+sudo install -m 0600 /dev/null /etc/zeek-pinode/wazuh-registration.pass
+sudo nano /etc/zeek-pinode/wazuh-registration.pass        # paste the password, save
+```
+
+Run the installer again. `--firewall` takes the management network's range and closes every inbound port except SSH from that range, so make sure the range includes the computer you are connecting from; `--watchdog` makes the Pi restart itself if it ever hangs. Both are recommended:
+
+```bash
+sudo ./install.sh --firewall 192.168.1.0/24 --watchdog
+```
+
+The installer:
+
+1. checks the Pi model, the operating system, memory, storage and network time, and refuses a 32-bit system or a capture interface that carries the default route;
+2. tells NetworkManager or systemd-networkd to leave the capture interface without an address;
+3. adds the Zeek and Wazuh package repositories, each trusted only through a signing key whose fingerprint is fixed in the script, and allows only the Wazuh agent to come from the Wazuh repository;
+4. installs Zeek 9.0 and the Wazuh agent 4.14.11 (held at that version so automatic updates cannot make it newer than the managers);
+5. creates the `zeek` user, installs the sensor's scripts in `/opt/zeek-pinode` and its systemd services;
+6. checks the configuration, writes the Zeek and agent configuration, and starts Zeek and then the agent;
+7. reports whether the agent has connected to the managers, Zeek's status and the first health result.
+
+Every step is logged to `/var/log/zeek-pinode-install.log`. If `eth0` still had an address from before, the installer says so: restart the Pi to release it.
+
+```bash
+sudo reboot
+```
+
+## 9. Check that it works
+
+Log back in after the restart and work through these checks. Each should pass before you move on.
+
+**Zeek is running.**
+
+```bash
+sudo -u zeek /opt/zeek/bin/zeekctl status
+```
+
+The `zeek` line shows `running`.
+
+**The capture port is up and has no address.**
+
+```bash
+ip -br addr show eth0
+```
+
+It shows `UP` and no IP address.
+
+**Zeek sees traffic.** After a minute or two, connection records appear:
+
+```bash
+sudo tail -n 3 /opt/zeek/logs/current/conn.log
+sudo tail -n 1 /opt/zeek/logs/current/capture_loss.log
+```
+
+In the capture-loss line, `acks` should be above zero and `percent_lost` close to zero. If no records appear, the mirror port is not delivering traffic: see [Troubleshooting](#15-troubleshooting).
+
+**The health check passes.**
+
+```bash
+sudo tail -n 1 /opt/zeek/logs/zeek_health.log
+```
+
+It shows `"health":"ok"`, the CPU temperature, `"clock_synced":"yes"` and `"throttled":"0x0"`.
+
+**The agent is connected.**
+
+```bash
+sudo grep status= /var/ossec/var/run/wazuh-agentd.state
+```
+
+It shows `status='connected'`. The agent also appears under its name in the Wazuh agent list.
+
+**An alert reaches Wazuh.** From any computer whose traffic the Pi watches, open `https://dns.google` in a browser. Within a minute or two Wazuh raises rule **150030** (*connected to DNS-over-HTTPS service dns.google*) for that computer, with `_sensor` set to the Pi's name and `_client` to the client code. If it does, the whole chain works: mirror port, Zeek, agent, managers and rules.
+
+## 10. Day-to-day operation
+
+The sensor looks after itself. Every five minutes a timer archives and expires Zeek's logs and runs the health check, which restarts Zeek if it has stopped (at most three times an hour, after which the alert stays raised for someone to look at). Once a day another timer refreshes the threat intelligence. Zeek's logs are rotated hourly and kept, compressed, for `ZEEK_LOG_RETENTION_DAYS` days (seven by default).
+
+| Task | Command |
+|---|---|
+| Zeek status | `sudo -u zeek /opt/zeek/bin/zeekctl status` |
+| Latest health result | `sudo tail -n 1 /opt/zeek/logs/zeek_health.log` |
+| Agent connection | `sudo grep status= /var/ossec/var/run/wazuh-agentd.state` |
+| Live logs | `/opt/zeek/logs/current/` |
+| Archived logs | `/opt/zeek/logs/YYYY-MM-DD/` |
+| The sensor's own messages | `journalctl -u zeek -u zeek-health -u zeek-intel-sync -u zeek-nic-tune` |
+| Refresh the intelligence now | `sudo systemctl start zeek-intel-sync` |
+| Apply a configuration change | `sudo systemctl restart zeek wazuh-agent` |
+| Check the agent configuration only | `sudo /opt/zeek-pinode/bin/wazuh-agent-configure --check` |
+| Stop the sensor | `sudo systemctl stop wazuh-agent zeek` |
+
+**Updating the sensor.** Pull the repository and run the installer again. It never overwrites the configuration or the password:
+
+```bash
+cd ~/wazuh-zeek-pinode && git pull && sudo ./install.sh
+```
+
+**Updating Zeek and the operating system.** Zeek's patch releases in the 9.0 series arrive with the normal updates. Restart Zeek afterwards:
+
+```bash
+sudo apt update && sudo apt full-upgrade -y && sudo systemctl restart zeek
+```
+
+**Upgrading the Wazuh agent.** The agent is held at the version the managers run, because an agent must never be newer than its manager. Once the managers have been upgraded:
+
+```bash
+sudo ./install.sh --wazuh-version <managers' version, for example 4.14.12-1>
+```
+
+## 11. Configuration reference
+
+All settings live in `/etc/zeek-pinode/zeek-pinode.conf` as `KEY=value` lines. The file is read, never executed: unknown keys are refused, every value is checked, and an empty value means the default. It must belong to root and must not be writable by anyone else. Apply a change with `sudo systemctl restart zeek wazuh-agent`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `ZEEK_INTERFACES` | (required) | Capture interface(s), comma-separated. Normally `eth0`. A Wi-Fi interface is refused. |
+| `ZEEK_WORKERS` | `auto` | Zeek workers per interface. `auto` means one, run as a single standalone Zeek process, which is right for a Pi. `2` or `3` runs a small Zeek cluster on a Pi with 8 GB or more. |
+| `ZEEK_LOCAL_NETS` | RFC 1918 ranges and `fc00::/7` | The client's internal networks. The rules depend on these being right. |
+| `ZEEK_LOCAL_ZONES` | | Internal DNS zones, used to spot internal names resolving to external addresses. |
+| `ZEEK_SENSOR_NAME` | host name | Sensor and agent name. |
+| `ZEEK_CLIENT` | | Client short code as stored in Pulse; added to every record and used for the default agent group `Linux_<code>`. |
+| `ZEEK_LOG_RETENTION_DAYS` | `7` | Days of compressed logs kept on the Pi. Raise it on an SSD. |
+| `ZEEK_CAPTURE_FILTER` | | Optional BPF filter for all capture, for example `not (vlan 300)`. |
+| `ZEEK_AF_PACKET_BUFFER_MB` | `64` | Capture ring buffer per worker (at most 512). |
+| `ZEEK_NIC_TUNING` | `yes` | Turn off the capture port's offloads and enable promiscuous mode at start-up. |
+| `ZEEK_SHIP_REJECTED` | `no` | Also send every refused connection attempt to Wazuh, for the Wazuh blog rules 132703 and 132704. The sensor's own scan detection reports scans either way. |
+| `ZEEK_SCAN_IGNORE` | | Sources never reported as scanners, such as an authorised vulnerability scanner. |
+| `ZEEK_INTEL_SYNC` | `yes` | Refresh the threat intelligence daily. |
+| `ZEEK_INTEL_BASE_URL` | the public ruleset's `lists/` | Where the intelligence lists come from. |
+| `PI_TEMP_WARN_C` | `80` | CPU temperature at which the health check reports the sensor as degraded (50 to 85). |
+| `WAZUH_MANAGER` | `xdr.hedsec.cyber-defence.io` | The managers, through the HAProxy load balancers. |
+| `WAZUH_MANAGER_PORT` | `1514` | |
+| `WAZUH_REGISTRATION_SERVER` | `WAZUH_MANAGER` | Enrolment service. |
+| `WAZUH_REGISTRATION_PORT` | `1515` | |
+| `WAZUH_REGISTRATION_PASSWORD_FILE` | `/etc/zeek-pinode/wazuh-registration.pass` | The enrolment password; must be readable by its owner only. |
+| `WAZUH_MANAGER_CA_FILE` | | CA certificate of the enrolment service. When set, the agent refuses to enrol with a manager it cannot verify. |
+| `WAZUH_AGENT_NAME` | `ZEEK_SENSOR_NAME` | |
+| `WAZUH_AGENT_GROUPS` | `Linux_<ZEEK_CLIENT>` | Agent groups; each must exist on the managers. |
+| `WAZUH_LOGS` | see [section 12](#12-what-the-sensor-sends-and-detects) | Zeek logs sent to Wazuh. |
+| `WAZUH_EPS` | `500` | Events per second the agent may send (at most 1,000). |
+| `WAZUH_HOST_MONITORING` | `yes` | File integrity monitoring, configuration assessment, rootkit checks, inventory and the system journal for the Pi itself. |
+
+## 12. What the sensor sends and detects
+
+Zeek writes its logs as JSON. Every record carries `_path` (the log it came from), `_sensor` (the Pi's name) and `_client` (the client code), so it can be traced back once it reaches Graylog and Pulse. The Pi keeps the full logs; the agent sends only those the rules use, listed in `WAZUH_LOGS`:
+
+| Log | Volume | Used for |
+|---|---|---|
+| `notice` | low | Zeek's and the sensor's detections: scans, password guessing, DNS tunnelling, TLS weaknesses, Heartbleed, packet loss. |
+| `intel` | low | Sightings of indicators from the UK Cyber Defence lists. |
+| `conn_wazuh` | low | Only connections worth an alert: internet hosts reaching internal administrative services, internal hosts using SMB, RDP and similar towards the internet, large uploads, long connections to the internet, cleartext services. |
+| `files_wazuh` | low | Only executables, scripts, installers and disk images transferred. |
+| `dns` | high | DGA malware, DNS tunnelling, unusually long names. |
+| `http`, `ssl` | medium | Log4Shell, payloads fetched by IP address, PowerShell web requests, path traversal, passwords over plain HTTP, DNS over HTTPS. |
+| `ssh`, `ftp`, `snmp`, `rdp`, `software`, `smb_mapping` | low | Logins from the internet, cleartext FTP, default SNMP communities, legacy RDP, administrative shares, new software. |
+| `capture_loss`, `reporter` | low | Sensor health. |
+
+`kerberos`, `ntlm`, `dce_rpc` and `smb_files` add Kerberoasting, password spraying, DCSync and remote service and task creation detections. They are busy where Windows servers talk to each other, so add them only where the Pi watches domain-controller traffic, and fill in the `zeek-domain-controllers` list on the managers first. The health line in `/opt/zeek/logs/zeek_health.log` is always sent.
+
+The sensor adds its own Zeek scripts to Zeek's standard detections: port and address scan detection (`UKCD::Port_Scan`, `UKCD::Address_Scan`), DNS tunnelling detection (`UKCD::DNS_Tunnelling`), and daily threat intelligence. `zeek-pinode-intel-sync` downloads the Hive lists and the malicious-ioc lists from the ruleset repository, checks every entry, and writes them in `/var/lib/zeek-pinode/intel/`. Zeek then matches the indicators against every connection, DNS lookup, web host name, TLS server name and file it sees. An indicator expires three days after its last refresh, so entries removed from the lists drop out of the sensor.
+
+The alerts themselves come from the ruleset's rules 132700 to 132732 and 150000 to 150119, described in its README under *Zeek Network Sensor Rules*. The Pi node and the server node produce identical records, so the same rules serve both.
+
+## 13. Health checks and Pi-specific alerts
+
+The health check writes one line to `/opt/zeek/logs/zeek_health.log` every five minutes, which the agent sends to Wazuh. It reports one of three states.
+
+| State | When | Wazuh rule |
+|---|---|---|
+| `ok` | Zeek running, the log disk below 90% full, the CPU below `PI_TEMP_WARN_C`, no current under-voltage or throttling, and the clock synchronised | none (not stored) |
+| `degraded` | Any of: the log disk 90% full; the CPU at or above `PI_TEMP_WARN_C`; under-voltage or throttling now; the clock not synchronised | 150118 (level 7) |
+| `down` | A Zeek process is not running. Zeek is restarted automatically | 150119 (level 10) |
+
+The message says which condition applies. Under-voltage means the power supply is too weak or its cable too thin: use the official supply. A high temperature means the Pi needs better cooling or more air around it. An unsynchronised clock matters because a Pi without a battery clock starts with the wrong time after a power cut, and every record would carry it; check that the Pi can reach a time server (port 123/udp). The `throttled` field records the firmware's flags, including events since boot (for example `0x50000` means under-voltage and throttling have happened since the last restart but are not happening now).
+
+Packet loss is reported separately: rule 150115 when Zeek misses 10% or more of packets in a measuring period, and rule 150069 when the capture port sees almost no traffic, which nearly always means the mirror port has stopped delivering it.
+
+## 14. Security
+
+The sensor is designed to be safe on a sensitive network.
+
+**Zeek and the capture port.** Zeek never runs as root. It runs as the `zeek` user with only the two Linux capabilities that packet capture needs, inside a systemd sandbox: read-only system, private temporary files, no device access, no new privileges, and only the network families it uses. All Zeek's own ports (cluster communication and metrics) listen on the Pi's loopback interface only. The capture port takes no address, answers no ARP, and has IPv6 disabled, so nothing on the watched network can talk to the sensor.
+
+**The Wazuh agent.** It refuses remote commands and has active response disabled, so nothing on the Pi can be run from a manager. The enrolment password is readable by root alone and never appears in the configuration or the logs; set `WAZUH_MANAGER_CA_FILE` to make the agent verify the manager's certificate before enrolling.
+
+**Packages and configuration.** Package repositories are trusted only through signing keys whose fingerprints are fixed in the installer, and only the Wazuh agent may come from the Wazuh repository. The configuration file is read, never executed, and refused if anyone but root can change it. The Zeek digest salt is random for each sensor, and Zeek's notice emails are disabled. The threat intelligence is downloaded over HTTPS with the certificate verified, and every entry is checked before Zeek sees it.
+
+**The Pi itself.** `--firewall` closes every inbound port except SSH from the management network. Use SSH keys only (set in Imager), keep the operating system updated, and keep the Pi physically secure, since anyone holding its storage holds the client's network records.
+
+## 15. Troubleshooting
+
+**The installer stops with "carries the default route".** The capture interface is still how the Pi reaches the network. Complete [section 5](#5-set-up-the-management-connection) so that the default route uses the management interface, then run the installer again.
+
+**`eth0` has an address after installation.** Restart the Pi; the installer's network settings take effect at boot. If it still has one, check that `/etc/NetworkManager/conf.d/90-zeek-pinode.conf` (Raspberry Pi OS) or `/etc/systemd/network/05-zeek-pinode-eth0.network` (Ubuntu) exists, and that nothing else (such as a netplan file naming `eth0`) gives it one. The sensor still works with an address on `eth0`, but it leaves ARP and IPv6 on so as not to cut itself off, and it should not stay that way.
+
+**No records in `conn.log`.** The mirror port is not delivering traffic. Check the link light on `eth0` and `ip -s link show eth0` (the RX counter should rise), and check the switch's mirror session: the source port, the direction (both), and that the destination is the Pi's port. `sudo tcpdump -ni eth0 -c 20` shows whether any packets arrive at all.
+
+**The agent will not connect or enrol.** Check the password file, that the group in `WAZUH_AGENT_GROUPS` exists on the managers, that no other agent already uses the same name, and that the Pi can reach the managers: `timeout 5 bash -c '</dev/tcp/xdr.hedsec.cyber-defence.io/1514' && echo open`, and the same for 1515. The agent's log is `/var/ossec/logs/ossec.log`. A message that a Zeek log could not be opened is normal once at start-up for logs Zeek has not written yet.
+
+**High packet loss (rule 150115).** The Pi cannot keep up. Mirror less traffic (one uplink, or exclude a backup VLAN with `ZEEK_CAPTURE_FILTER`), make sure the Pi is not throttling (`zeek_health.log`), or on a Pi with 8 GB try `ZEEK_WORKERS=2`.
+
+**The disk is filling (health `degraded`).** Lower `ZEEK_LOG_RETENTION_DAYS`, or move to a larger SSD. `sudo du -sh /opt/zeek/logs/*` shows where the space goes.
+
+**The threat intelligence does not refresh.** Run `sudo systemctl start zeek-intel-sync` and read `journalctl -u zeek-intel-sync`. A failed download keeps the previous files and is retried the next day; behind a proxy, add `Environment=HTTPS_PROXY=...` to the service with `sudo systemctl edit zeek-intel-sync`. On a sensor without internet access, set `ZEEK_INTEL_SYNC=no` and load a copy of the ruleset's `lists/` directory by hand:
+
+```bash
+sudo -u zeek /opt/zeek-pinode/bin/zeek-pinode-intel-sync --source /path/to/wazuh/lists
+```
+
+**Zeek keeps stopping.** Read `journalctl -u zeek` and `sudo -u zeek /opt/zeek/bin/zeekctl diag`. A Pi with too little memory for the chosen `ZEEK_WORKERS` is the usual cause; go back to `auto`.
+
+## 16. Removing the sensor
+
+```bash
+cd ~/wazuh-zeek-pinode
+sudo ./uninstall.sh            # removes the sensor's services, scripts and network settings
+sudo ./uninstall.sh --purge    # also removes Zeek, the agent, the configuration, the logs and the key
+```
+
+After `--purge`, remove the agent from the Wazuh managers as well, and restart the Pi so that the operating system manages `eth0` again.
+
+## 17. Testing and development
+
+`tests/run-tests.sh` tests the whole chain on any Linux machine with Docker, `tcpreplay`, `iproute2` and `python3-scapy`. It starts a throwaway Wazuh 4.14.11 manager, deploys a copy of the ruleset to it with the ruleset's own scripts, runs `install.sh` in a clean Ubuntu 26.04 or Debian 13 container (a container has no systemd, so the test then runs each service's commands itself, in the same order and as the same users), seeds the threat intelligence from the ruleset's lists, replays a synthetic capture into a virtual capture port, and checks that each expected rule raised an alert:
+
+```bash
+sudo tests/run-tests.sh /path/to/UK-Cyber-Defence/wazuh ubuntu
+sudo tests/run-tests.sh /path/to/UK-Cyber-Defence/wazuh debian
+```
+
+The GitHub workflow runs `shellcheck`, the Python checks and this test on arm64 (the Pi's architecture) and amd64, for both operating systems, on every push and weekly.
+
+| Path | Contents |
+|---|---|
+| `install.sh`, `uninstall.sh` | Installer and remover. |
+| `bin/` | `zeek-pinode-configure` (Zeek configuration), `wazuh-agent-configure` (agent configuration), `zeek-pinode-nic-tune`, `zeek-pinode-health`, `zeek-pinode-intel-sync`, `zeek-pinode-touch-logs`. |
+| `lib/` | Shared shell functions, configuration parsing and checking; the threat intelligence list table. |
+| `zeek/site/` | Site policy and the UK Cyber Defence Zeek scripts (shared with the server node). |
+| `systemd/` | Services, timers, the agent drop-in and the log rotation file. |
+| `config/` | Example configuration and the example Ubuntu management-interface file. |
+| `tests/` | End-to-end test and test capture generator. |
+
+## 18. Licence
+
+Released under the [MIT licence](LICENSE), copyright 2026 UK Cyber Defence Ltd. The repository contains only UK Cyber Defence's own work. Zeek (BSD licence) and the Wazuh agent (GNU GPL version 2) are installed from their publishers' repositories and remain under their own licences; [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) lists them.
+
+## Author
+
+**Peter Bassill** — [UK Cyber Defence](https://cyber-defence.io) ([peter@cyber-defence.io](mailto:peter@cyber-defence.io))
