@@ -96,7 +96,7 @@ If the Pi will boot from an NVMe or USB SSD, connect the SSD to your computer wi
 
 1. Start Raspberry Pi Imager. Choose your Pi model, then the operating system: *Raspberry Pi OS (other) → Raspberry Pi OS Lite (64-bit)*, or *Other general-purpose OS → Ubuntu → Ubuntu Server 26.04 LTS (64-bit)*. Choose the SSD or card as the storage.
 2. When Imager offers to customise the operating system, accept and set:
-   - **Hostname**: the sensor's name, for example `zeek-baktil-01`. It becomes the Wazuh agent name.
+   - **Hostname**: the sensor's name, for example `zeek-cust-01`. It becomes the Wazuh agent name.
    - **Username and password**: an administrator account (not `pi`), with a strong password.
    - **Wireless LAN**: only if Wi-Fi will be the management connection. Set the wireless country.
    - **Locale settings**: time zone `Etc/UTC`.
@@ -160,8 +160,8 @@ On UniFi, Aruba, HPE, Netgear and most other managed switches the setting is cal
 You need three things from the SOC before installing:
 
 1. **The enrolment password** for the Wazuh managers. Do not put it in email or tickets; copy it straight into the file in step 8.
-2. **The client short code** as stored in Pulse (for example `BAKTIL`). It is added to every record and decides the agent group.
-3. **The agent group** `Linux_<code>` must exist on the managers, or enrolment fails. On the Wazuh master node: `sudo /var/ossec/bin/agent_groups -a -g Linux_BAKTIL -q`.
+2. **The client short code** as stored in Pulse (for example `CUST`). It is added to every record and decides the agent group.
+3. **The agent group** `Linux_<code>` must exist on the managers, or enrolment fails. On the Wazuh master node: `sudo /var/ossec/bin/agent_groups -a -g Linux_CUST -q`.
 
 The managers must also have the Zeek rules (`rules/132700-zeek.xml` and `rules/150000-zeek_sensor.xml`) deployed from the ruleset repository, with its two seed lists `zeek-approved-inbound-hosts` and `zeek-domain-controllers` declared. The ruleset's README describes this.
 
