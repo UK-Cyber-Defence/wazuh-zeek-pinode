@@ -316,6 +316,7 @@ All settings live in `/etc/zeek-pinode/zeek-pinode.conf` as `KEY=value` lines. T
 | `ZEEK_DHCP_SERVERS` | | The network's DHCP servers. When set, any other host answering DHCP requests is reported as a rogue DHCP server. |
 | `ZEEK_FIRST_SEEN` | `yes` | Report first sightings on industrial networks (see section 12). |
 | `ZEEK_FIRST_SEEN_LEARN_DAYS` | `7` | Days after the first-seen database is created during which the sensor learns silently. `0` reports from the start. |
+| `ZEEK_FIRST_SEEN_FORGET_DAYS` | `180` | A sighting not repeated for about this many days is forgotten, and reported if it returns. `0` never forgets. |
 | `ZEEK_OT_NETS` | | Plant networks in which every new device is reported. Leave empty on office networks. |
 | `ZEEK_INTEL_SYNC` | `yes` | Refresh the threat intelligence daily. |
 | `ZEEK_INTEL_BASE_URL` | the public ruleset's `lists/` | Where the intelligence lists come from. |
@@ -369,7 +370,21 @@ The rules grade each operation by direction and by who issued it. Anything from 
 
 A plant network changes rarely: the same masters poll the same controllers with the same functions for years, so something seen for the first time deserves a look, and is often the only sign of an intruder using legitimate protocol functions. The sensor records what it sees in an SQLite database, `/var/lib/zeek-pinode/state/first-seen.sqlite`, so reboots and upgrades do not make everything new again, and reports a device appearing on a network listed in `ZEEK_OT_NETS` (`UKCD::New_OT_Device`, rule 150139), two hosts talking over an industrial service for the first time (`UKCD::New_ICS_Peer`, 150140), and a host sending a device a write, control, state, program or configuration operation it has not sent that device before (`UKCD::New_ICS_Operation`, 150141, or 150142 at level 10 for a first stop, restart or program transfer).
 
-For `ZEEK_FIRST_SEEN_LEARN_DAYS` (seven) after the database is created, sightings are recorded silently while the sensor learns the plant's normal traffic. Leave the Pi in place at least that long before relying on these alerts, and delete the database to learn again after a planned change to the plant. Each sighting is looked up at most once a day, and the database is written only when something is new, so the SD card or SSD sees very few writes.
+For `ZEEK_FIRST_SEEN_LEARN_DAYS` (seven) after the database is created, sightings are recorded silently while the sensor learns the plant's normal traffic. Leave the Pi in place at least that long before relying on these alerts. A sighting that is not repeated for about `ZEEK_FIRST_SEEN_FORGET_DAYS` (180) is forgotten, so a device or an operation that returns after a long absence is reported again. Each sighting is looked up, with a read, at most once an hour; the database is written when something is new and about once a month to renew what is still being seen, so the SD card or SSD sees very few writes.
+
+The database is managed with `zeek-pinode-first-seen`, while Zeek runs:
+
+```sh
+sudo /opt/zeek-pinode/bin/zeek-pinode-first-seen status                                   # when learning ends, what is known
+sudo /opt/zeek-pinode/bin/zeek-pinode-first-seen list                                     # every entry, in the form approve and forget take
+sudo /opt/zeek-pinode/bin/zeek-pinode-first-seen approve device 10.20.30.77               # a new HMI, before it is plugged in
+sudo /opt/zeek-pinode/bin/zeek-pinode-first-seen approve peer 502/tcp 10.20.30.77 10.20.30.10
+sudo /opt/zeek-pinode/bin/zeek-pinode-first-seen approve op modbus 10.20.30.77 10.20.30.10 WRITE_SINGLE_REGISTER
+sudo /opt/zeek-pinode/bin/zeek-pinode-first-seen forget --host 10.20.30.77                # report everything about this host again
+sudo /opt/zeek-pinode/bin/zeek-pinode-first-seen relearn                                  # learn silently again from now, keeping what is known
+```
+
+`approve` records a planned change before it happens, so that it is not reported; `forget` removes entries, so that they are reported if seen again; `relearn` restarts the learning period after a larger change to the plant. Zeek looks at the database again within the hour, so none of these needs a restart. The protocol and operation names are those in `ics_wazuh.log` (`ics_protocol`, `ics_operation`), and `list` prints every entry in the form the other commands take.
 
 Industrial ports (Modbus, S7, DNP3, EtherNet/IP, BACnet, IEC 60870-5-104, OPC UA, Niagara Fox, CODESYS, Omron FINS, GE SRTP, PROFINET, HART-IP, MELSEC and others) are also checked at connection level, so an internet host reaching one, or an internal host using one towards the internet, raises an alert whether or not Zeek parses the protocol.
 
