@@ -169,6 +169,11 @@ ZEEK_CLIENT=TEST
 ZEEK_INTEL_SYNC=no
 ZEEK_SHIP_REJECTED=yes
 ZEEK_DHCP_SERVERS=192.168.10.1
+ZEEK_OT_NETS=192.168.10.0/24
+ZEEK_FIRST_SEEN_LEARN_DAYS=0
+# The first release's default list, as an upgraded sensor still has it:
+# it must be read as "default", or the ICS and Windows alerts fail.
+WAZUH_LOGS=notice intel conn_wazuh files_wazuh dns http ssl ssh ftp snmp rdp software smb_mapping capture_loss reporter
 WAZUH_MANAGER=127.0.0.1
 WAZUH_AGENT_GROUPS=default
 EOF
@@ -210,20 +215,6 @@ if (( ! NO_MANAGER )); then
     node grep -q "^status='connected'" /var/ossec/var/run/wazuh-agentd.state ||
         { node tail -n 20 /var/ossec/logs/ossec.log >&2; log "FAIL: the agent did not connect"; exit 1; }
     log "agent connected"
-    # On first contact the manager sends the agent its group's shared
-    # configuration and the agent reloads its daemons. The log collector can
-    # miss records written during that reload, so wait for it to finish.
-    for _ in $(seq 1 24); do
-        node grep -q "reloading due to shared configuration changes" /var/ossec/logs/ossec.log && break
-        sleep 5
-    done
-    for _ in $(seq 1 30); do
-        sleep 5
-        node /var/ossec/bin/wazuh-control status 2>/dev/null | grep -q 'wazuh-logcollector is running' &&
-            node grep -q "^status='connected'" /var/ossec/var/run/wazuh-agentd.state && break
-    done
-    sleep 10
-    log "agent settled after its shared configuration"
 fi
 log "Zeek: $(node setpriv --reuid=zeek --regid=zeek --init-groups /opt/zeek/bin/zeekctl status | awk 'NR > 1 {print $1 " " $2 " " $4}' | paste -sd, -) on $(node uname -m)"
 
@@ -279,6 +270,9 @@ if (( NO_MANAGER )); then
         ics_wazuh.log '"ics_operation":"COLD_RESTART"' "ICS: DNP3 cold restart"
         ics_wazuh.log '"ics_operation":"DEVICE_RESTART"' "ICS: DNP3 restart reported"
         ics_wazuh.log '"ics_category":"auth_failure"' "ICS: MQTT sign-in refused"
+        notice.log '"note":"UKCD::New_OT_Device"' "first sighting: new device"
+        notice.log '"note":"UKCD::New_ICS_Peer"' "first sighting: new industrial peer"
+        notice.log '"note":"UKCD::New_ICS_Operation"' "first sighting: new industrial operation"
     )
     found() { node grep -qF -- "$2" "/opt/zeek/logs/current/$1" 2>/dev/null; }
 
@@ -354,6 +348,10 @@ else
         150223 "ICS: Modbus listen-only and DNP3 cold restart by an unapproved host"
         150242 "ICS: MQTT broker refused a sign-in"
         150255 "ICS: DNP3 outstation reports a restart"
+        150139 "first sighting: new device on the plant network"
+        150140 "first sighting: new pair of hosts on an industrial service"
+        150141 "first sighting: first write between two hosts"
+        150142 "first sighting: first restart between two hosts"
     )
 
     # Zeek raises the scan and tunnelling notices when its 5-minute counting

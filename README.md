@@ -314,6 +314,9 @@ All settings live in `/etc/zeek-pinode/zeek-pinode.conf` as `KEY=value` lines. T
 | `ZEEK_ICS_REPEAT_MINUTES` | `10` | An identical industrial operation is reported once and then at most once in this many minutes, with a count of the repeats. |
 | `ZEEK_ALLOWED_SERVICE_DOMAINS` | | Domains of remote access tools, tunnelling services and file-sharing sites the client uses legitimately (for example `teamviewer.com`). They are never reported. |
 | `ZEEK_DHCP_SERVERS` | | The network's DHCP servers. When set, any other host answering DHCP requests is reported as a rogue DHCP server. |
+| `ZEEK_FIRST_SEEN` | `yes` | Report first sightings on industrial networks (see section 12). |
+| `ZEEK_FIRST_SEEN_LEARN_DAYS` | `7` | Days after the first-seen database is created during which the sensor learns silently. `0` reports from the start. |
+| `ZEEK_OT_NETS` | | Plant networks in which every new device is reported. Leave empty on office networks. |
 | `ZEEK_INTEL_SYNC` | `yes` | Refresh the threat intelligence daily. |
 | `ZEEK_INTEL_BASE_URL` | the public ruleset's `lists/` | Where the intelligence lists come from. |
 | `PI_TEMP_WARN_C` | `80` | CPU temperature at which the health check reports the sensor as degraded (50 to 85). |
@@ -325,13 +328,13 @@ All settings live in `/etc/zeek-pinode/zeek-pinode.conf` as `KEY=value` lines. T
 | `WAZUH_MANAGER_CA_FILE` | | CA certificate of the enrolment service. When set, the agent refuses to enrol with a manager it cannot verify. |
 | `WAZUH_AGENT_NAME` | `ZEEK_SENSOR_NAME` | |
 | `WAZUH_AGENT_GROUPS` | `Linux_<ZEEK_CLIENT>` | Agent groups; each must exist on the managers. |
-| `WAZUH_LOGS` | see [section 12](#12-what-the-sensor-sends-and-detects) | Zeek logs sent to Wazuh. |
+| `WAZUH_LOGS` | `default` | Zeek logs sent to Wazuh; see [section 12](#12-what-the-sensor-sends-and-detects). |
 | `WAZUH_EPS` | `500` | Events per second the agent may send (at most 1,000). |
 | `WAZUH_HOST_MONITORING` | `yes` | File integrity monitoring, configuration assessment, rootkit checks, inventory and the system journal for the Pi itself. |
 
 ## 12. What the sensor sends and detects
 
-Zeek writes its logs as JSON. Every record carries `_path` (the log it came from), `_sensor` (the Pi's name) and `_client` (the client code), so it can be traced back once it reaches Graylog and Pulse. The Pi keeps the full logs; the agent sends only those the rules use, listed in `WAZUH_LOGS`:
+Zeek writes its logs as JSON. Every record carries `_path` (the log it came from), `_sensor` (the Pi's name) and `_client` (the client code), so it can be traced back once it reaches Graylog and Pulse. The Pi keeps the full logs; the agent sends only those the rules use, listed in `WAZUH_LOGS`. The word `default` there stands for the standard set below, which grows as the sensor gains detections, so a Pi whose `WAZUH_LOGS` contains `default` sends each new log when it is upgraded. Name a log to add it and put `-` before one to drop it, for example `WAZUH_LOGS=default modbus -software`. The standard set:
 
 | Log | Volume | Used for |
 |---|---|---|
@@ -346,11 +349,13 @@ Zeek writes its logs as JSON. Every record carries `_path` (the log it came from
 | `ssh`, `ftp`, `snmp`, `rdp`, `software`, `smb_mapping` | low | Logins from the internet, cleartext FTP, default SNMP communities, legacy RDP, administrative shares, new software. |
 | `capture_loss`, `reporter` | low | Sensor health. |
 
-The full `kerberos`, `ntlm`, `dce_rpc` and `smb_files` logs are busy where Windows servers talk to each other; the `_wazuh` copies carry only what the rules use, and the rules match either. The health line in `/opt/zeek/logs/zeek_health.log` is always sent. A sensor installed before these logs existed keeps the `WAZUH_LOGS` line in its configuration file: add `ics_wazuh kerberos_wazuh ntlm_wazuh dce_rpc_wazuh smb_files_wazuh` to it when upgrading.
+The full `kerberos`, `ntlm`, `dce_rpc` and `smb_files` logs are busy where Windows servers talk to each other; the `_wazuh` copies carry only what the rules use, and the rules match either. The health line in `/opt/zeek/logs/zeek_health.log` is always sent. Earlier releases wrote the whole default list into the configuration file; a `WAZUH_LOGS` that still holds one of those lists exactly is read as `default`. A list written by hand without `default` is used as it stands, and `wazuh-agent-configure` names the default logs it leaves out each time it runs.
+
+When the agent restarts or reloads, as it does whenever the managers change its group's shared configuration, its log collector resumes each log from where it stopped and reads the backlog faster than the reloading agent takes it. The sensor raises the collector's queue from 1,024 lines to 32,768 (`logcollector.queue_size` in `local_internal_options.conf`), so a restart's backlog is queued rather than dropped.
 
 The sensor adds its own Zeek scripts to Zeek's standard detections: port and address scan detection (`UKCD::Port_Scan`, `UKCD::Address_Scan`), DNS tunnelling detection (`UKCD::DNS_Tunnelling`), the use of about forty remote access tools, tunnelling services and anonymous file-sharing sites (`UKCD::Remote_Access_Tool`, `UKCD::Tunnel_Service`, `UKCD::File_Sharing_Service`, once per host and service per day), LDAP passwords sent without TLS (`UKCD::LDAP_Cleartext_Bind`), servers accepting SMB version 1 (`UKCD::SMBv1_In_Use`), rogue DHCP servers when `ZEEK_DHCP_SERVERS` is set (`UKCD::Unknown_DHCP_Server`), cryptocurrency miners signing in to a pool, and daily threat intelligence. `zeek-pinode-intel-sync` downloads the Hive lists and the malicious-ioc lists from the ruleset repository, checks every entry, and writes them in `/var/lib/zeek-pinode/intel/`. Zeek then matches the indicators against every connection, DNS lookup, web host name, TLS server name and file it sees. An indicator expires three days after its last refresh, so entries removed from the lists drop out of the sensor.
 
-The alerts themselves come from the ruleset's rules 132700 to 132733, 150000 to 150138 and 150200 to 150256, described in its README under *Zeek Network Sensor Rules*. The Pi node and the server node produce identical records, so the same rules serve both.
+The alerts themselves come from the ruleset's rules 132700 to 132733, 150000 to 150142 and 150200 to 150256, described in its README under *Zeek Network Sensor Rules*. The Pi node and the server node produce identical records, so the same rules serve both.
 
 ### Industrial control systems
 
@@ -359,6 +364,12 @@ A Pi on a plant or building-management switch is often the only view of controll
 It reports writes to coils and registers, DNP3 output commands, stops, restarts and forced listen-only mode, program, UMAS, firmware and file transfers, configuration and clock changes, refused MQTT sign-ins, device identification, diagnostics, protocol errors, and outstations reporting a restart or trouble. Reads inside the monitored networks are the plant's polling and are never sent. An identical operation (the same hosts, protocol, operation, unit and result) is sent at most once every `ZEEK_ICS_REPEAT_MINUTES`, and the next record says how many were held back, so a register written every second reaches Wazuh every ten minutes, not every second; refused sign-ins repeat every ten seconds instead, so password guessing still arrives as a series. The script is the server node's `ics.zeek`, so both produce the same records; the server node can also load the CISA ICSNPP parsers for S7comm, EtherNet/IP, BACnet, OPC UA and other protocols, which the Pi node does not yet build.
 
 The rules grade each operation by direction and by who issued it. Anything from the internet is level 12. Inside the network the managers' lists decide: `zeek-ics-masters` holds the SCADA servers and HMIs whose routine writes are counted but not stored, and `zeek-ics-engineering` the engineering workstations whose program and state changes are recorded at levels 3 to 7. A stop, restart or program download from a host on neither list is level 12. Until both lists are filled in, every write, command and change is treated as coming from an unapproved host.
+
+### First sightings
+
+A plant network changes rarely: the same masters poll the same controllers with the same functions for years, so something seen for the first time deserves a look, and is often the only sign of an intruder using legitimate protocol functions. The sensor records what it sees in an SQLite database, `/var/lib/zeek-pinode/state/first-seen.sqlite`, so reboots and upgrades do not make everything new again, and reports a device appearing on a network listed in `ZEEK_OT_NETS` (`UKCD::New_OT_Device`, rule 150139), two hosts talking over an industrial service for the first time (`UKCD::New_ICS_Peer`, 150140), and a host sending a device a write, control, state, program or configuration operation it has not sent that device before (`UKCD::New_ICS_Operation`, 150141, or 150142 at level 10 for a first stop, restart or program transfer).
+
+For `ZEEK_FIRST_SEEN_LEARN_DAYS` (seven) after the database is created, sightings are recorded silently while the sensor learns the plant's normal traffic. Leave the Pi in place at least that long before relying on these alerts, and delete the database to learn again after a planned change to the plant. Each sighting is looked up at most once a day, and the database is written only when something is new, so the SD card or SSD sees very few writes.
 
 Industrial ports (Modbus, S7, DNP3, EtherNet/IP, BACnet, IEC 60870-5-104, OPC UA, Niagara Fox, CODESYS, Omron FINS, GE SRTP, PROFINET, HART-IP, MELSEC and others) are also checked at connection level, so an internet host reaching one, or an internal host using one towards the internet, raises an alert whether or not Zeek parses the protocol.
 
