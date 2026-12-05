@@ -295,7 +295,8 @@ install_files() {
     install -m 0644 -o root -g root "${SRC_DIR}/lib/common.sh" "${SRC_DIR}/lib/intel-lists.conf" "${NODE_PREFIX}/lib/"
 
     install -d -m 0755 -o root -g root "${ZEEK_PREFIX}/share/zeek/site/ukcd"
-    install -m 0644 -o root -g root "${SRC_DIR}"/zeek/site/ukcd/*.zeek "${ZEEK_PREFIX}/share/zeek/site/ukcd/"
+    install -m 0644 -o root -g root "${SRC_DIR}"/zeek/site/ukcd/*.zeek "${SRC_DIR}"/zeek/site/ukcd/*.sig \
+        "${ZEEK_PREFIX}/share/zeek/site/ukcd/"
     install -m 0644 -o root -g root "${SRC_DIR}/zeek/site/ukcd-local.zeek" "${ZEEK_PREFIX}/share/zeek/site/"
 
     install -d -m 0750 -o zeek -g zeek "${ZEEK_PREFIX}/logs" "${ZEEK_PREFIX}/spool"

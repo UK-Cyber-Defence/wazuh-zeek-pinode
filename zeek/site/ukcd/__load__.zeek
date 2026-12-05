@@ -10,3 +10,7 @@
 @load ./scan
 @load ./dns-tunnelling
 @load ./intel
+@load ./ics
+@load ./services
+@load ./protocols
+@load-sigs ./mining
