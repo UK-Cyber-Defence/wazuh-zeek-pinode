@@ -114,8 +114,26 @@ cleanup() {
     docker rm -f "${NODE}" "${MANAGER}" >/dev/null 2>&1 || true
     ip link del zp-cap0 >/dev/null 2>&1 || true
 }
-trap cleanup EXIT
+# shellcheck disable=SC2317,SC2329  # called by the EXIT trap
+stop_pulse() { [[ -z "${PULSE_PID:-}" ]] || kill "${PULSE_PID}" >/dev/null 2>&1 || true; }
+trap 'stop_pulse; cleanup' EXIT
 mkdir -p "${OUT}"
+
+# ----------------------------------------------- a stand-in for Pulse --
+# The sensor is enrolled with it by install.sh and reports to it once Zeek
+# runs (tests/pulse-mock.py; tests/sync-tests.sh tests the agent itself).
+readonly PULSE_DIR="${OUT}/pulse" PULSE_PORT=18443 PULSE_CODE="TESTTESTTESTTEST"
+rm -rf -- "${PULSE_DIR}"; mkdir -p "${PULSE_DIR}"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -keyout "${PULSE_DIR}/key.pem" -out "${PULSE_DIR}/cert.pem" >/dev/null 2>&1 ||
+    { echo "cannot make a certificate for the stand-in for Pulse (is openssl installed?)" >&2; exit 2; }
+printf '[{"name":"zeek-pinode-test","client":"TEST","code_sha256":"%s"}]\n' \
+    "$(printf '%s' "${PULSE_CODE}" | sha256sum | cut -d' ' -f1)" > "${PULSE_DIR}/sensors.json"
+python3 -I "${ROOT}/tests/pulse-mock.py" --dir "${PULSE_DIR}" --port "${PULSE_PORT}" \
+    --cert "${PULSE_DIR}/cert.pem" --key "${PULSE_DIR}/key.pem" &
+PULSE_PID=$!
+for _ in $(seq 1 50); do [[ -e "${PULSE_DIR}/ready" ]] && break; sleep 0.1; done
+[[ -e "${PULSE_DIR}/ready" ]] || { echo "the stand-in for Pulse did not start" >&2; exit 2; }
 
 # ---------------------------------------------------------------- manager --
 docker rm -f "${MANAGER}" "${NODE}" >/dev/null 2>&1 || true
@@ -181,8 +199,11 @@ docker run -d --name "${NODE}" --network host --cap-add NET_ADMIN --cap-add NET_
 node bash -c 'apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends ca-certificates >/dev/null'
 if [[ -n "${BUILD_CA:-}" ]]; then
     docker cp "${BUILD_CA}" "${NODE}:/usr/local/share/ca-certificates/test-proxy.crt"
-    node update-ca-certificates >/dev/null 2>&1
 fi
+# The sensor trusts the stand-in for Pulse as it would trust Pulse's own
+# certificate: through the system's trust store.
+docker cp "${PULSE_DIR}/cert.pem" "${NODE}:/usr/local/share/ca-certificates/pulse-test.crt"
+node update-ca-certificates >/dev/null 2>&1
 # No systemd in a container: a stand-in systemctl records what install.sh asks
 # for and reports every unit as inactive. dpkg-divert keeps it in place if a
 # package installs systemd.
@@ -230,6 +251,8 @@ EOF
 umask 077
 printf '%s\n' "$1" > /etc/zeek-pinode/wazuh-registration.pass
 EOS
+node bash -c "umask 077; printf '%s\n' '${PULSE_CODE}' > /root/pulse-code"
+readonly PULSE_ARGS="--pulse-url https://localhost:${PULSE_PORT} --pulse-code-file /root/pulse-code"
 if [[ -n "${UPGRADE_FROM}" ]]; then
     log "installing the previous release (${UPGRADE_FROM}) first"
     git -C "${ROOT}" -c safe.directory="${ROOT}" archive --prefix=previous/ "${UPGRADE_FROM}" | node tar -C /root/src -xf -
@@ -258,7 +281,7 @@ EOS
         { tail -n 5 "${OUT}/install-previous.log" >&2; log "FAIL: the previous release is not healthy before the upgrade"; exit 1; }
     log "the previous release is installed, running and healthy"
 fi
-node bash -c "cd /root/src/$(basename "${ROOT}") && ./install.sh --no-start ${ICS_ARGS}" > "${OUT}/install.log" 2>&1 ||
+node bash -c "cd /root/src/$(basename "${ROOT}") && ./install.sh --no-start ${ICS_ARGS} ${PULSE_ARGS}" > "${OUT}/install.log" 2>&1 ||
     { tail -n 30 "${OUT}/install.log" >&2; log "FAIL: install.sh"; exit 1; }
 log "install.sh completed ($(grep -c '\[install\]' "${OUT}/install.log") steps logged)"
 want_version="$(cat "${ROOT}/VERSION")"
@@ -517,6 +540,28 @@ else
     done
 fi
 
+# The report to Pulse: enrolled by install.sh, sent as zeek-sync as the
+# timer would send it, and read here from what the stand-in received.
+node /opt/zeek-pinode/bin/zeek-pinode-sync checkin --now > "${OUT}/sync.log" 2>&1 || true
+pulse_check() {   # $1 = description, $2 = a Python expression over d, the sensor's record at the stand-in
+    if python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]))[0]; sys.exit(0 if eval(sys.argv[2], {"d": d}) else 1)' \
+            "${PULSE_DIR}/sensors.json" "$2" 2>/dev/null; then
+        printf '  PASS %-16s %s\n' "pulse" "$1"
+    else
+        printf '  FAIL %-16s %s\n' "pulse" "$1"; fail=1
+    fi
+}
+pulse_check "install.sh enrolled the sensor" 'd.get("status") == "active" and d["software"]["edition"] == "pinode"'
+pulse_check "enrolment reported the site's settings" 'd["settings"]["ZEEK_DOMAIN_CONTROLLERS"] == ["192.168.10.5"] and d["settings"]["ZEEK_LOCAL_NETS"] == ["192.168.10.0/24"]'
+pulse_check "the report carries the sensor's health" 'd["last_checkin"]["health"]["health"] == "ok"'
+pulse_check "the report carries the release and Zeek version" "d[\"last_checkin\"][\"software\"][\"version\"] == \"$(cat "${ROOT}/VERSION")\" and d[\"last_checkin\"][\"software\"][\"zeek\"].startswith(\"9.\")"
+pulse_check "the report names the capture interface" 'd["last_checkin"]["capture"]["interfaces"] == ["zp-cap0"]'
+if node test "$(node stat -c '%a %U' /var/lib/zeek-pinode/sync/key.pem 2>/dev/null)" = "400 zeek-sync" && ! node test -e /root/pulse-code; then
+    printf '  PASS %-16s %s\n' "pulse" "the key belongs to zeek-sync alone and the used code is gone"
+else
+    printf '  FAIL %-16s %s\n' "pulse" "the key belongs to zeek-sync alone and the used code is gone"; fail=1
+fi
+
 # Site roles: the sensor marks each record the rules grade with the role its
 # own settings give the hosts. Checked in Zeek's logs, with or without a
 # manager: log, then every text one record must hold.
@@ -581,6 +626,9 @@ fs_check "the database still belongs to zeek" '[[ -z "$(node sh -c "find /var/li
 # On failure, show what Zeek wrote and what the agent reported, so a
 # failure in CI can be traced to the stage that lost the record.
 diagnose() {
+    log "diagnostics: the report to Pulse"
+    cat "${OUT}/sync.log" >&2 2>/dev/null || true
+    tail -n 3 "${PULSE_DIR}/requests.jsonl" 2>/dev/null | cut -c1-300 >&2 || true
     log "diagnostics: notices Zeek wrote, by type"
     node sh -c 'grep -ho "\"note\":\"[^\"]*\"" /opt/zeek/logs/current/notice.log | sort | uniq -c' >&2 || true
     log "diagnostics: dhcp.log"

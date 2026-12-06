@@ -1,0 +1,12 @@
+# UK Cyber Defence Zeek Pi node: report to Pulse.
+[Unit]
+Description=Zeek Pi node: report to Pulse (timer)
+Documentation=https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

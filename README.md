@@ -275,6 +275,7 @@ The sensor looks after itself. Every five minutes a timer archives and expires Z
 | Apply a configuration change | `sudo systemctl restart zeek wazuh-agent` |
 | Check the agent configuration only | `sudo /opt/zeek-pinode/bin/wazuh-agent-configure --check` |
 | Are the ICS parsers installed for this Zeek? | `/opt/zeek-pinode/bin/zeek-pinode-ics-install --check` |
+| Is the sensor reporting to Pulse? | `sudo /opt/zeek-pinode/bin/zeek-pinode-sync status` |
 | Stop the sensor | `sudo systemctl stop wazuh-agent zeek` |
 
 **Updating the sensor.** Pull the repository and run the installer again. It never overwrites the configuration or the password:
@@ -282,6 +283,18 @@ The sensor looks after itself. Every five minutes a timer archives and expires Z
 ```bash
 cd ~/wazuh-zeek-pinode && git pull && sudo ./install.sh
 ```
+
+**Reporting to Pulse.** A sensor can report itself to the Pulse portal, where it then appears on the client's dashboard with its health, packet loss, versions and last contact. In Pulse, staff add the sensor to the client with the same name as `ZEEK_SENSOR_NAME`, and Pulse issues a one-time enrolment code. On the sensor:
+
+```bash
+sudo /opt/zeek-pinode/bin/zeek-pinode-sync enrol --url https://pulse.cyber-defence.io
+```
+
+and type the code at the prompt (or give `install.sh` `--pulse-url` and `--pulse-code-file`, which deletes the file once the code is used). Enrolment makes a signing key that never leaves the sensor and registers its public half with Pulse. From then on a timer sends one HTTPS request to Pulse about every five minutes, signed with that key. The sensor only calls out: nothing listens, and the only new requirement is outbound HTTPS from the management interface to Pulse.
+
+The report holds the sensor's health record, the versions of the sensor, Zeek and the agent, the capture interfaces and measured packet loss, and whether the agent is connected. At enrolment the sensor also sends the present values of the settings listed in `lib/managed-settings.conf`, so that Pulse shows the sensor as it is. It never sends traffic, logs, the Wazuh enrolment password or its own key. This release reports only: settings are still changed on the sensor, not from Pulse.
+
+The Pulse module that receives these reports is being built to the same specification; until it is in service there is nothing to enrol with, and a sensor that is not enrolled sends nothing. If Pulse cannot be reached, or revokes the sensor, the sensor carries on monitoring exactly as before; only what Pulse shows is affected. `sudo /opt/zeek-pinode/bin/zeek-pinode-sync status` says whether the sensor is enrolled and how the last report went.
 
 **Releases.** Each release is a tag on `main` (`v1.0.0-beta.2`, for example) and a GitHub Release, and `CHANGELOG.md` says what changed in it and what needs doing when updating. Install a release, not whatever `main` holds that day: after cloning, run `git checkout v<version>` with the latest version from the [releases page](https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode/releases). The version a sensor runs is in `/opt/zeek-pinode/VERSION` and in the `version` field of every health record, so it can be read on the managers. To update a sensor, read the new release's notes and then:
 
@@ -452,6 +465,8 @@ The sensor is designed to be safe on a sensitive network.
 
 **The ICS parsers.** They are compiled code that runs inside Zeek, so they reach a sensor by one route only: a bundle whose SHA-256 is written in this repository, which is changed by reviewed commits. A bundle on the releases page that is not listed is not used by any sensor. The installer downloads over HTTPS from this repository's releases alone, executes nothing from a bundle, refuses any archive entry that is not a plain file, directory or relative link inside Zeek's two parser directories, and removes setuid and group-write bits. The parsers' source is fixed by commit in `lib/ics-packages.conf`, and the sensor carries no compiler.
 
+**Reports to Pulse.** They are sent by an account, `zeek-sync`, that can read Zeek's records and the sensor's settings and change nothing. Each request is signed with an Ed25519 key readable by that account alone, over the method, path, time, a random nonce and the body, so a request cannot be altered or replayed, and Pulse holds only the public key. The sensor verifies Pulse's certificate, follows no redirect, and treats every answer as data: nothing received from Pulse is executed, and this release accepts no configuration from it.
+
 **The Pi itself.** `--firewall` closes every inbound port except SSH from the management network. Use SSH keys only (set in Imager), keep the operating system updated, and keep the Pi physically secure, since anyone holding its storage holds the client's network records.
 
 ## 15. Troubleshooting
@@ -499,6 +514,8 @@ sudo tests/run-tests.sh /path/to/UK-Cyber-Defence/wazuh debian
 
 With `--no-manager` the test starts no manager: it checks instead that the agent's configuration passes the agent's own tests, that Zeek wrote each expected record, and that every log the agent is configured to read exists. Wazuh publishes no arm64 manager image, so this is the mode for an arm64 machine such as a Pi.
 
+`tests/sync-tests.sh` tests the agent that reports to Pulse against `tests/pulse-mock.py`, a stand-in that implements Pulse's side of enrolment and check-in as the Pulse network sensors module specification defines it: the signature against the specification's test vector, enrolment with a one-time code, what is reported, and what each side must refuse (a replayed or altered request, an unknown sensor, a stale clock, a redirect, an untrusted certificate, a revoked sensor). The end-to-end test also enrols its sensor with the stand-in and checks the report it receives.
+
 `tests/ics-install-tests.sh` tests the ICS bundle installer on its own, in a throwaway container with synthetic bundles and a stand-in for Zeek: what it must refuse (a wrong or unlisted SHA-256, entries outside the parser directories, links that leave them, devices, bundles for another Zeek version, architecture or set of parsers), and that a refusal or a failed installation leaves the sensor as it was.
 
 The `ci` workflow runs `shellcheck`, the Python checks, the bundle installer's tests and the end-to-end test for both operating systems on every push and weekly: with the test manager and its alerts on amd64, and with `--no-manager` on arm64, the Pi's architecture.
@@ -513,13 +530,13 @@ To change a parser's version, change its commit in `lib/ics-packages.conf` (keep
 | Path | Contents |
 |---|---|
 | `install.sh`, `uninstall.sh` | Installer and remover. |
-| `bin/` | `zeek-pinode-configure` (Zeek configuration), `wazuh-agent-configure` (agent configuration), `zeek-pinode-nic-tune`, `zeek-pinode-health`, `zeek-pinode-intel-sync`, `zeek-pinode-first-seen`, `zeek-pinode-ics-install`, `zeek-pinode-touch-logs`. |
-| `lib/` | Shared shell functions, configuration parsing and checking; the threat intelligence list table; the ICS parsers' commits (`ics-packages.conf`) and the bundles a sensor may install (`ics-bundles.conf`). |
+| `bin/` | `zeek-pinode-configure` (Zeek configuration), `wazuh-agent-configure` (agent configuration), `zeek-pinode-nic-tune`, `zeek-pinode-health`, `zeek-pinode-intel-sync`, `zeek-pinode-first-seen`, `zeek-pinode-ics-install`, `zeek-pinode-sync` (reports to Pulse), `zeek-pinode-settings`, `zeek-pinode-touch-logs`. |
+| `lib/` | Shared shell functions, configuration parsing and checking; the threat intelligence list table; the ICS parsers' commits (`ics-packages.conf`) and the bundles a sensor may install (`ics-bundles.conf`); the settings Pulse may hold (`managed-settings.conf`). |
 | `tools/` | `build-ics-bundle.sh`, which the `ics-bundles` workflow runs to build the ICS parser bundles. Never run it on a sensor. |
 | `zeek/site/` | Site policy and the UK Cyber Defence Zeek scripts (shared with the server node). |
 | `systemd/` | Services, timers, the agent drop-in and the log rotation file. |
 | `config/` | Example configuration and the example Ubuntu management-interface file. |
-| `tests/` | End-to-end test and test capture generator; the ICS bundle installer's tests and their synthetic bundles. |
+| `tests/` | End-to-end test and test capture generator; the ICS bundle installer's tests and their synthetic bundles; the Pulse agent's tests and the stand-in for Pulse they run against (`pulse-mock.py`). |
 
 ## 18. Licence
 
