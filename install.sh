@@ -53,7 +53,10 @@
 #       Pi), and holds Zeek at that version; if no bundle fits, the sensor
 #       is installed without the parsers and says so
 #    7. validates the configuration, writes the Zeek and agent configuration
-#    8. starts Zeek, then the agent, and enables the health and intel timers
+#    8. with OS_AUTO_UPDATES=yes (the default), sets the operating system to
+#       install its security updates every day, never touching Zeek or the
+#       agent, and to restart at OS_AUTO_REBOOT when an update needs it
+#    9. starts Zeek, then the agent, and enables the health and intel timers
 # =============================================================================
 
 set -Eeuo pipefail
@@ -93,7 +96,7 @@ log() { printf '%s [install] %s\n' "$(ts)" "$*" | tee -a "${LOG_FILE}" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 trap 'die "failed at line ${LINENO}"' ERR
 
-usage() { sed -n '2,57p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while (( $# )); do
     case "$1" in
@@ -537,6 +540,17 @@ start_services() {
     if [[ -e "${NODE_STATE_DIR}/sync/sensor.json" ]]; then systemctl start zeek-sync.timer; fi
 }
 
+# -------------------------------------------- operating system updates --
+# Apply OS_AUTO_UPDATES and OS_AUTO_REBOOT. A sensor on which automatic
+# updates cannot be set up is still installed and still monitors; its
+# health record says that they are not in place.
+configure_os_updates() {
+    if ! ZEEK_PINODE_CONFIG="${CONFIG_DIR}/zeek-pinode.conf" "${NODE_PREFIX}/bin/zeek-pinode-os-updates" 2>&1 | tee -a "${LOG_FILE}" >&2; then
+        log "WARNING: automatic operating system updates are NOT set up (above). The sensor is installed;"
+        log "WARNING: run ${NODE_PREFIX}/bin/zeek-pinode-os-updates to try again, or set OS_AUTO_UPDATES=no."
+    fi
+}
+
 # --------------------------------------------------------------- Pulse --
 # Enrol the sensor with Pulse when asked to. A sensor that cannot be
 # enrolled is still installed and still monitors: enrolment can be run
@@ -569,6 +583,7 @@ main() {
     configure_watchdog
     configure_firewall
     configure
+    configure_os_updates
     start_services
     enrol_with_pulse
     log "done"

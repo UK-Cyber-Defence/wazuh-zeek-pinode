@@ -11,7 +11,7 @@
 #     "version":"1.0.0","health":"ok|degraded|down","nodes_running":1,"nodes_total":1,
 #     "crashed":"","disk_used_pct":41,"cpu_temp_c":52,"throttled":"0x0",
 #     "clock_synced":"yes","ics_parsers":"off|on|outdated|missing",
-#     "message":"..."}
+#     "os_updates":"on|off","reboot_required":"yes|no","message":"..."}
 #
 #  down      a Zeek process is not running (Zeek is restarted)
 #  degraded  the log disk is 90% full, the CPU is at or above PI_TEMP_WARN_C,
@@ -19,7 +19,12 @@
 #            synchronised (a Pi has no battery clock unless one is fitted,
 #            so a bad clock means bad timestamps), or ZEEK_ICS=yes but the
 #            ICS parsers are not installed for the Zeek that is running, or
-#            are not the set this release pins
+#            are not the set this release pins, or OS_AUTO_UPDATES=yes but
+#            automatic updates are not in place
+#
+#  reboot_required says that an installed update is waiting for a restart.
+#  It does not make the sensor degraded: with OS_AUTO_REBOOT set to a time
+#  the sensor restarts itself, and with "no" the restart is the operator's.
 #
 #  The result key is "health", not "status", which Wazuh reserves.
 #  --status runs no checks and prints the latest result.
@@ -111,6 +116,12 @@ if [[ "${CFG[ZEEK_ICS]}" == yes ]]; then
     else ics="missing"; fi
 fi
 
+# Operating system updates: whether the daily run is set up, and whether an
+# update that has been installed is waiting for a restart.
+os_updates="$(os_updates_state)"
+reboot_required="no"
+[[ -e "${REBOOT_REQUIRED_FILE}" ]] && reboot_required="yes"
+
 # ----------------------------------------------------------------- result --
 health="ok"; rc=0; message="Zeek running (${total} process(es))${temp_text}"
 problems=()
@@ -120,6 +131,7 @@ problems=()
 [[ "${clock}" == no ]] && problems+=("clock not synchronised")
 [[ "${ics}" == outdated ]] && problems+=("the ICS parsers are not the set this release pins (run zeek-pinode-ics-install)")
 [[ "${ics}" == missing ]] && problems+=("ZEEK_ICS=yes but the ICS parsers are not installed for this Zeek version (run zeek-pinode-ics-install)")
+[[ "${CFG[OS_AUTO_UPDATES]}" == yes && "${os_updates}" == off ]] && problems+=("OS_AUTO_UPDATES=yes but automatic updates are not set up (run zeek-pinode-os-updates as root)")
 if (( ${#problems[@]} )); then
     health="degraded"; rc=1
     message="$(IFS=';'; printf '%s' "${problems[*]}")"
@@ -131,11 +143,11 @@ elif (( running < total )); then
     health="down"; rc=2; message="${running} of ${total} Zeek processes running; not running: ${crashed}"
 fi
 
-line="$(printf '{"ts":"%s","_path":"zeek_health","_sensor":"%s",%s"version":"%s","health":"%s","nodes_running":%d,"nodes_total":%d,"crashed":"%s","disk_used_pct":%d,"cpu_temp_c":%d,"throttled":"%s","clock_synced":"%s","ics_parsers":"%s","message":"%s"}' \
+line="$(printf '{"ts":"%s","_path":"zeek_health","_sensor":"%s",%s"version":"%s","health":"%s","nodes_running":%d,"nodes_total":%d,"crashed":"%s","disk_used_pct":%d,"cpu_temp_c":%d,"throttled":"%s","clock_synced":"%s","ics_parsers":"%s","os_updates":"%s","reboot_required":"%s","message":"%s"}' \
     "$(ts)" "$(json_escape "${CFG[ZEEK_SENSOR_NAME]}")" \
     "${CFG[ZEEK_CLIENT]:+\"_client\":\"$(json_escape "${CFG[ZEEK_CLIENT]}")\",}" \
     "${SENSOR_VERSION}" "${health}" "${running}" "${total}" "$(json_escape "${crashed}")" "${disk_pct}" "${temp_c}" \
-    "${throttled}" "${clock}" "${ics}" "$(json_escape "${message}")")"
+    "${throttled}" "${clock}" "${ics}" "${os_updates}" "${reboot_required}" "$(json_escape "${message}")")"
 
 # Keep the file small: the agent tolerates truncation.
 if [[ -f "${HEALTH_LOG}" ]] && (( $(stat -c '%s' -- "${HEALTH_LOG}") > HEALTH_LOG_MAX_BYTES )); then

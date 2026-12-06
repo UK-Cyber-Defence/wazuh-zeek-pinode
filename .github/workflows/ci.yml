@@ -21,7 +21,7 @@ jobs:
         run: |
           shellcheck -x install.sh uninstall.sh lib/common.sh tests/run-tests.sh \
             tests/ics-install-tests.sh tests/sync-tests.sh tools/build-ics-bundle.sh tools/changelog-section.sh \
-            bin/zeek-pinode-settings \
+            bin/zeek-pinode-settings bin/zeek-pinode-os-updates \
             bin/zeek-pinode-configure bin/zeek-pinode-health bin/zeek-pinode-nic-tune \
             bin/zeek-pinode-touch-logs bin/wazuh-agent-configure
       # The version must be a version, and must be written up in the changelog.
