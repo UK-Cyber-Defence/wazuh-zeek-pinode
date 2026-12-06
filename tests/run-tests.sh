@@ -124,6 +124,9 @@ mkdir -p /run/lock
 printf 'analysisd.rlimit_nofile=16384\nremoted.rlimit_nofile=16384\nwazuh_db.rlimit_nofile=16384\n' >> /var/ossec/etc/local_internal_options.conf
 "${repo}/tools/declare-lists.sh" --no-restart lists seed-lists >/dev/null
 "${repo}/deploy.sh" --no-restart --allow-dirty >/dev/null
+# The test capture's domain controller (tests/gen-test-pcap.py), for the
+# rules that depend on which hosts are domain controllers.
+printf '192.168.10.5:test domain controller\n' >> /var/ossec/etc/lists/zeek-domain-controllers
 sed -i '0,/<use_password>no<\/use_password>/s//<use_password>yes<\/use_password>/' /var/ossec/etc/ossec.conf
 printf '%s\n' "$2" > /var/ossec/etc/authd.pass
 chown root:wazuh /var/ossec/etc/authd.pass; chmod 0640 /var/ossec/etc/authd.pass
@@ -299,6 +302,17 @@ if (( NO_MANAGER )); then
         dce_rpc_wazuh.log '"operation":"DRSGetNCChanges"' "DCSync call"
         dce_rpc_wazuh.log '"operation":"BaseRegSaveKey"' "registry hive saved"
         dce_rpc_wazuh.log '"operation":"EfsRpcOpenFileRaw"' "PetitPotam call"
+        dce_rpc_wazuh.log '"operation":"CreateServiceW"' "service created over RPC"
+        dce_rpc_wazuh.log '"operation":"SchRpcRegisterTask"' "scheduled task registered over RPC"
+        dce_rpc_wazuh.log '"operation":"ExecMethod"' "WMI method executed"
+        dce_rpc_wazuh.log '"operation":"IsPathSupported"' "ShadowCoerce call"
+        dce_rpc_wazuh.log '"operation":"RpcRemoteFindFirstPrinterChangeNotificationEx"' "PrinterBug call"
+        dce_rpc_wazuh.log '"operation":"RpcAddPrinterDriverEx"' "printer driver installed over RPC"
+        dce_rpc_wazuh.log '"operation":"NetrServerAuthenticate3"' "Netlogon authentications"
+        kerberos_wazuh.log '"error_msg":"KDC_ERR_PREAUTH_FAILED"' "Kerberos pre-authentication failures"
+        kerberos_wazuh.log '"error_msg":"KDC_ERR_C_PRINCIPAL_UNKNOWN"' "Kerberos requests for unknown accounts"
+        kerberos_wazuh.log '"error_msg":"KDC_ERR_CLIENT_REVOKED"' "Kerberos sign-in to a locked-out account"
+        kerberos_wazuh.log '"cipher":"rc4-hmac"' "Kerberos service tickets with RC4"
         ics_wazuh.log '"ics_operation":"WRITE_SINGLE_REGISTER"' "ICS: Modbus register write"
         ics_wazuh.log '"ics_direction":"inbound"' "ICS: operation from the internet"
         ics_wazuh.log '"ics_category":"discovery"' "ICS: device identification"
@@ -379,8 +393,19 @@ else
         150074 "cryptocurrency mining pool sign-in"
         150094 "RDP password guessing"
         150110 "DCSync from a host that is not a domain controller"
+        150111 "service created over RPC"
+        150112 "scheduled task registered over RPC"
         150113 "registry hive saved over remote registry"
+        150114 "WMI method executed remotely"
+        150121 "Kerberoasting: RC4 service tickets"
+        150123 "Kerberos password guessing or spraying"
+        150125 "Kerberos account name guessing"
+        150126 "Kerberos sign-in to a locked-out account"
         150130 "coerced authentication (PetitPotam)"
+        150131 "coerced authentication (ShadowCoerce)"
+        150132 "coerced authentication of a domain controller (PrinterBug)"
+        150133 "printer driver installed over RPC (PrintNightmare)"
+        150135 "Zerologon: burst of Netlogon authentications"
         150136 "LDAP password in clear"
         150137 "SMB version 1 accepted"
         150138 "rogue DHCP server"
