@@ -44,6 +44,11 @@
 #  that Zeek loaded the parsers, that the Modbus and DNP3 records now come
 #  from them, and that the health record says the parsers are on.
 #
+#  UPGRADE_FROM=<git ref> first installs and starts the sensor as it was at
+#  that commit or tag (the previous release), with the settings that release
+#  knew, and then installs this tree over it as an operator would, before
+#  the same test. It needs the repository's history (a full clone).
+#
 #  ICS_PINNED=yes does the same with the bundle the repository pins for the
 #  test sensor (lib/ics-bundles.conf): install.sh downloads it, as it does on
 #  a real sensor. If no bundle is pinned for the Zeek version the sensor
@@ -90,6 +95,11 @@ if [[ -n "${ICS_BUNDLE}" ]]; then
     [[ "${ICS_SHA}" =~ ^[0-9a-f]{64}$ ]] || { echo "ICS_BUNDLE: ${ICS_BUNDLE}.sha256 holds no SHA-256" >&2; exit 2; }
     ICS_ARGS="--ics-bundle /root/ics-bundle.tar.gz --ics-sha256 ${ICS_SHA}"
 fi
+UPGRADE_FROM="${UPGRADE_FROM:-}"
+if [[ -n "${UPGRADE_FROM}" ]]; then
+    git -C "${ROOT}" -c safe.directory="${ROOT}" rev-parse --verify --quiet "${UPGRADE_FROM}^{commit}" >/dev/null ||
+        { echo "UPGRADE_FROM: ${UPGRADE_FROM} is not a commit in this repository (a full clone is needed)" >&2; exit 2; }
+fi
 ICS_PINNED="${ICS_PINNED:-}"
 [[ -z "${ICS_PINNED}" || ( "${ICS_PINNED}" == yes && -z "${ICS_BUNDLE}" ) ]] || { echo "ICS_PINNED is yes or unset, and not used with ICS_BUNDLE" >&2; exit 2; }
 # The ICS parsers are part of this run.
@@ -135,7 +145,11 @@ printf 'analysisd.rlimit_nofile=16384\nremoted.rlimit_nofile=16384\nwazuh_db.rli
 "${repo}/deploy.sh" --no-restart --allow-dirty >/dev/null
 # The test capture's domain controller (tests/gen-test-pcap.py), for the
 # rules that depend on which hosts are domain controllers.
-printf '192.168.10.5:test domain controller\n' >> /var/ossec/etc/lists/zeek-domain-controllers
+# Only a ruleset from before site roles moved to the sensor has this list;
+# later ones read the role from the record (ZEEK_DOMAIN_CONTROLLERS below).
+if [[ -f /var/ossec/etc/lists/zeek-domain-controllers ]]; then
+    printf '192.168.10.5:test domain controller\n' >> /var/ossec/etc/lists/zeek-domain-controllers
+fi
 sed -i '0,/<use_password>no<\/use_password>/s//<use_password>yes<\/use_password>/' /var/ossec/etc/ossec.conf
 printf '%s\n' "$2" > /var/ossec/etc/authd.pass
 chown root:wazuh /var/ossec/etc/authd.pass; chmod 0640 /var/ossec/etc/authd.pass
@@ -202,6 +216,9 @@ ZEEK_CLIENT=TEST
 ZEEK_INTEL_SYNC=no
 ZEEK_SHIP_REJECTED=yes
 ZEEK_DHCP_SERVERS=192.168.10.1
+ZEEK_DOMAIN_CONTROLLERS=192.168.10.5
+ZEEK_ICS_MASTERS=192.168.10.61,192.168.99.0/24
+ZEEK_APPROVED_INBOUND_HOSTS=192.168.10.11
 ZEEK_OT_NETS=192.168.10.0/24
 ZEEK_FIRST_SEEN_LEARN_DAYS=0
 # The first release's default list, as an upgraded sensor still has it:
@@ -213,9 +230,45 @@ EOF
 umask 077
 printf '%s\n' "$1" > /etc/zeek-pinode/wazuh-registration.pass
 EOS
+if [[ -n "${UPGRADE_FROM}" ]]; then
+    log "installing the previous release (${UPGRADE_FROM}) first"
+    git -C "${ROOT}" -c safe.directory="${ROOT}" archive --prefix=previous/ "${UPGRADE_FROM}" | node tar -C /root/src -xf -
+    node bash <<'EOS' > "${OUT}/install-previous.log" 2>&1 || { tail -n 30 "${OUT}/install-previous.log" >&2; log "FAIL: the previous release did not install and start"; exit 1; }
+set -euo pipefail
+# The previous release refuses settings it does not know: give it only its own.
+cp /etc/zeek-pinode/zeek-pinode.conf /root/full.conf
+while IFS= read -r line; do
+    key="${line%%=*}"
+    if [[ "${line}" == \#* || -z "${line}" ]] || grep -q "^ *\[${key}\]=" /root/src/previous/lib/common.sh; then printf '%s\n' "${line}"; fi
+done < /root/full.conf > /etc/zeek-pinode/zeek-pinode.conf
+cd /root/src/previous && ./install.sh --no-start
+as_zeek() { setpriv --reuid=zeek --regid=zeek --init-groups "$@"; }
+/opt/zeek-pinode/bin/zeek-pinode-nic-tune
+/opt/zeek-pinode/bin/zeek-pinode-configure
+cd /
+setpriv --reuid=zeek --regid=zeek --init-groups --inh-caps=+net_raw,+net_admin \
+        --ambient-caps=+net_raw,+net_admin /opt/zeek/bin/zeekctl deploy ||
+    { /opt/zeek/bin/zeekctl diag 2>&1 | tail -n 30; exit 1; }
+as_zeek /opt/zeek-pinode/bin/zeek-pinode-touch-logs
+as_zeek /opt/zeek-pinode/bin/zeek-pinode-health || true
+tail -n 1 /opt/zeek/logs/zeek_health.log
+cp /root/full.conf /etc/zeek-pinode/zeek-pinode.conf
+EOS
+    tail -n 1 "${OUT}/install-previous.log" | grep -q '"health":"ok"' ||
+        { tail -n 5 "${OUT}/install-previous.log" >&2; log "FAIL: the previous release is not healthy before the upgrade"; exit 1; }
+    log "the previous release is installed, running and healthy"
+fi
 node bash -c "cd /root/src/$(basename "${ROOT}") && ./install.sh --no-start ${ICS_ARGS}" > "${OUT}/install.log" 2>&1 ||
     { tail -n 30 "${OUT}/install.log" >&2; log "FAIL: install.sh"; exit 1; }
 log "install.sh completed ($(grep -c '\[install\]' "${OUT}/install.log") steps logged)"
+want_version="$(cat "${ROOT}/VERSION")"
+[[ "$(node cat /opt/zeek-pinode/VERSION)" == "${want_version}" ]] || { log "FAIL: /opt/zeek-pinode/VERSION is not ${want_version}"; exit 1; }
+if [[ -n "${UPGRADE_FROM}" ]]; then
+    if ! grep -q "installing zeek-pinode ${want_version} (replacing " "${OUT}/install.log" || grep -q "(replacing nothing)" "${OUT}/install.log"; then
+        log "FAIL: install.sh did not see the previous installation"; exit 1
+    fi
+    log "upgraded to ${want_version}: $(grep -o "(replacing [^)]*)" "${OUT}/install.log")"
+fi
 if [[ -n "${ICS_PINNED}" ]]; then
     zeek_version="$(node /opt/zeek/bin/zeek --version | sed -n 's/.*version \([0-9][0-9.]*[0-9]\).*/\1/p')"
     if ! node /opt/zeek-pinode/bin/zeek-pinode-ics-install --has-bundle "${zeek_version}"; then
@@ -464,8 +517,33 @@ else
     done
 fi
 
+# Site roles: the sensor marks each record the rules grade with the role its
+# own settings give the hosts. Checked in Zeek's logs, with or without a
+# manager: log, then every text one record must hold.
+role_check() {   # $1 = description, $2 = log, rest = texts that one line must all contain
+    local what="$1" file="/opt/zeek/logs/current/$2"; shift 2
+    # shellcheck disable=SC2016  # expanded inside the container
+    if node sh -c 'f=$1; shift; out=$(cat "$f") || exit 1
+                   for t in "$@"; do out=$(printf "%s\n" "$out" | grep -F -- "$t") || exit 1; done' sh "${file}" "$@" 2>/dev/null; then
+        printf '  PASS %-16s %s\n' "site roles" "${what}"
+    else
+        printf '  FAIL %-16s %s\n' "site roles" "${what}"; fail=1
+    fi
+}
+role_check "a write by the HMI is marked as a master's" ics_wazuh.log '"ics_src":"192.168.10.61"' '"ics_src_role":"master"'
+role_check "a write by another host is marked as no role" ics_wazuh.log '"ics_src":"192.168.10.60"' '"ics_src_role":"none"'
+role_check "a call to the domain controller is marked" dce_rpc_wazuh.log '"id.resp_h":"192.168.10.5"' '"orig_dc":"no"' '"resp_dc":"yes"'
+role_check "a call to another server is marked" dce_rpc_wazuh.log '"id.resp_h":"192.168.10.10"' '"resp_dc":"no"'
+role_check "inbound administration of the bastion is marked approved" conn_wazuh.log '"id.resp_h":"192.168.10.11"' '"resp_approved":"yes"'
+role_check "inbound administration of another host is marked not approved" conn_wazuh.log '"ukcd_reason":"inbound_admin_service"' '"resp_approved":"no"'
+
 node tail -n 1 /opt/zeek/logs/zeek_health.log > "${OUT}/health.json"
 log "health line: $(cat "${OUT}/health.json")"
+if grep -qF "\"version\":\"${want_version}\"" "${OUT}/health.json"; then
+    printf '  PASS %-16s %s\n' "health" "the record carries version ${want_version}"
+else
+    printf '  FAIL %-16s %s\n' "health" "the record carries version ${want_version}"; fail=1
+fi
 ics_want="off"; [[ -n "${ICS_ON}" ]] && ics_want="on"
 if grep -qF "\"ics_parsers\":\"${ics_want}\"" "${OUT}/health.json"; then
     printf '  PASS %-16s %s\n' "health" "ICS parsers reported as ${ics_want}"

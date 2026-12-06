@@ -20,9 +20,14 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -x install.sh uninstall.sh lib/common.sh tests/run-tests.sh \
-            tests/ics-install-tests.sh tools/build-ics-bundle.sh \
+            tests/ics-install-tests.sh tools/build-ics-bundle.sh tools/changelog-section.sh \
             bin/zeek-pinode-configure bin/zeek-pinode-health bin/zeek-pinode-nic-tune \
             bin/zeek-pinode-touch-logs bin/wazuh-agent-configure
+      # The version must be a version, and must be written up in the changelog.
+      - name: version and changelog
+        run: |
+          grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,24})?' VERSION
+          tools/changelog-section.sh "$(cat VERSION)" > /dev/null
       - name: python
         run: |
           python3 -m py_compile bin/zeek-pinode-intel-sync bin/zeek-pinode-first-seen \
@@ -68,5 +73,39 @@ jobs:
           path: |
             tests/out/alerts.json
             tests/out/install.log
+            tests/out/health.json
+          if-no-files-found: ignore
+
+  # What an operator's update does: install the previous release (the commit
+  # or tag in tests/upgrade-from), run it, install this tree over it, and
+  # then run the whole test against the result.
+  upgrade:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out the Wazuh ruleset
+        uses: actions/checkout@v4
+        with:
+          repository: UK-Cyber-Defence/wazuh
+          path: wazuh-ruleset
+      - name: Install test tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q tcpreplay python3-scapy iproute2
+      - name: Install the previous release, update, replay and check
+        run: sudo env UPGRADE_FROM="$(cat tests/upgrade-from)" tests/run-tests.sh "$GITHUB_WORKSPACE/wazuh-ruleset" debian
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-upgrade
+          path: |
+            tests/out/alerts.json
+            tests/out/install.log
+            tests/out/install-previous.log
             tests/out/health.json
           if-no-files-found: ignore
