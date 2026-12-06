@@ -163,7 +163,7 @@ You need three things from the SOC before installing:
 2. **The client short code** as stored in Pulse (for example `CUST`). It is added to every record and decides the agent group.
 3. **The agent group** `Linux_<code>` must exist on the managers, or enrolment fails. On the Wazuh master node: `sudo /var/ossec/bin/agent_groups -a -g Linux_CUST -q`.
 
-The managers must also have the Zeek rules (`rules/132700-zeek.xml`, `rules/150000-zeek_sensor.xml` and, for industrial networks, `rules/150200-zeek_ics.xml`) deployed from the ruleset repository, with its four seed lists `zeek-approved-inbound-hosts`, `zeek-domain-controllers`, `zeek-ics-masters` and `zeek-ics-engineering` declared. Fill in `zeek-domain-controllers` before the sensor goes live, or replication between domain controllers alerts as DCSync; on a plant network fill in the two ICS lists as well (see [section 12](#12-what-the-sensor-sends-and-detects)). The ruleset's README describes this.
+The managers must also have the Zeek rules (`rules/132700-zeek.xml`, `rules/150000-zeek_sensor.xml` and, for industrial networks, `rules/150200-zeek_ics.xml`) deployed from the ruleset repository. The rules grade some events by what the hosts involved are at the site, and the sensor supplies that from its own settings: fill in `ZEEK_DOMAIN_CONTROLLERS` before the sensor goes live, or replication between domain controllers alerts as DCSync, and on a plant network fill in `ZEEK_ICS_MASTERS` and `ZEEK_ICS_ENGINEERING` as well (see [section 12](#12-what-the-sensor-sends-and-detects)).
 
 ## 8. Install the sensor
 
@@ -283,6 +283,14 @@ The sensor looks after itself. Every five minutes a timer archives and expires Z
 cd ~/wazuh-zeek-pinode && git pull && sudo ./install.sh
 ```
 
+**Releases.** Each release is a tag on `main` (`v1.0.0-beta.2`, for example) and a GitHub Release, and `CHANGELOG.md` says what changed in it and what needs doing when updating. Install a release, not whatever `main` holds that day: after cloning, run `git checkout v<version>` with the latest version from the [releases page](https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode/releases). The version a sensor runs is in `/opt/zeek-pinode/VERSION` and in the `version` field of every health record, so it can be read on the managers. To update a sensor, read the new release's notes and then:
+
+```bash
+cd ~/wazuh-zeek-pinode && git fetch --tags && git checkout v<version> && sudo ./install.sh
+```
+
+While the version carries a `-beta` suffix, settings may still change between releases. Security problems are reported as `SECURITY.md` describes.
+
 **Updating Zeek and the operating system.** Zeek's patch releases in the 9.0 series arrive with the normal updates. Restart Zeek afterwards:
 
 ```bash
@@ -319,6 +327,10 @@ All settings live in `/etc/zeek-pinode/zeek-pinode.conf` as `KEY=value` lines. T
 | `ZEEK_ICS_REPEAT_MINUTES` | `10` | An identical industrial operation is reported once and then at most once in this many minutes, with a count of the repeats. |
 | `ZEEK_ALLOWED_SERVICE_DOMAINS` | | Domains of remote access tools, tunnelling services and file-sharing sites the client uses legitimately (for example `teamviewer.com`). They are never reported. |
 | `ZEEK_DHCP_SERVERS` | | The network's DHCP servers. When set, any other host answering DHCP requests is reported as a rogue DHCP server. |
+| `ZEEK_DOMAIN_CONTROLLERS` | | Site role: the domain controllers, as addresses or CIDR networks. Replication between listed controllers is not reported; a print spooler notification sent to one is (PrinterBug). Written on `dce_rpc_wazuh` records as `orig_dc` and `resp_dc`. |
+| `ZEEK_ICS_MASTERS` | | Site role: SCADA servers, HMIs and historians that operate the process routinely. |
+| `ZEEK_ICS_ENGINEERING` | | Site role: engineering workstations that program and configure controllers. |
+| `ZEEK_APPROVED_INBOUND_HOSTS` | | Site role: internal hosts meant to be reached from the internet on an administrative port (a bastion or VPN concentrator). Written on `conn_wazuh` records as `resp_approved`. |
 | `ZEEK_FIRST_SEEN` | `yes` | Report first sightings on industrial networks (see section 12). |
 | `ZEEK_FIRST_SEEN_LEARN_DAYS` | `7` | Days after the first-seen database is created during which the sensor learns silently. `0` reports from the start. |
 | `ZEEK_FIRST_SEEN_FORGET_DAYS` | `180` | A sighting not repeated for about this many days is forgotten, and reported if it returns. `0` never forgets. |
@@ -369,7 +381,7 @@ A Pi on a plant or building-management switch is often the only view of controll
 
 It reports writes to coils and registers, DNP3 output commands, stops, restarts and forced listen-only mode, program, UMAS, firmware and file transfers, configuration and clock changes, refused MQTT sign-ins, device identification, diagnostics, protocol errors, and outstations reporting a restart or trouble. Reads inside the monitored networks are the plant's polling and are never sent. An identical operation (the same hosts, protocol, operation, unit and result) is sent at most once every `ZEEK_ICS_REPEAT_MINUTES`, and the next record says how many were held back, so a register written every second reaches Wazuh every ten minutes, not every second; refused sign-ins repeat every ten seconds instead, so password guessing still arrives as a series. The script is the server node's `ics.zeek`, so both produce the same records.
 
-The rules grade each operation by direction and by who issued it. Anything from the internet is level 12. Inside the network the managers' lists decide: `zeek-ics-masters` holds the SCADA servers and HMIs whose routine writes are counted but not stored, and `zeek-ics-engineering` the engineering workstations whose program and state changes are recorded at levels 3 to 7. A stop, restart or program download from a host on neither list is level 12. Until both lists are filled in, every write, command and change is treated as coming from an unapproved host.
+The rules grade each operation by direction and by who issued it. Anything from the internet is level 12. Inside the network the site's roles decide, and the sensor holds them: `ZEEK_ICS_MASTERS` names the SCADA servers and HMIs whose routine writes are counted but not stored, and `ZEEK_ICS_ENGINEERING` the engineering workstations whose program and state changes are recorded at levels 3 to 7. Each record carries the issuing host's role as `ics_src_role` (`master`, `engineering`, `both` or `none`). A stop, restart or program download from a host with no role is level 12. Until both settings are filled in, every write, command and change is treated as coming from an unapproved host. The roles are kept on the sensor and not in lists on the managers because clients that share managers would share those lists, and two sites often use the same private addresses.
 
 ### The ICS protocol parsers
 

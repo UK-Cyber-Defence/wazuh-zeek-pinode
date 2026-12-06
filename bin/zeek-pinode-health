@@ -8,7 +8,7 @@
 #  /opt/zeek/logs/zeek_health.log for the Wazuh agent:
 #
 #    {"ts":"...","_path":"zeek_health","_sensor":"...","_client":"...",
-#     "health":"ok|degraded|down","nodes_running":1,"nodes_total":1,
+#     "version":"1.0.0","health":"ok|degraded|down","nodes_running":1,"nodes_total":1,
 #     "crashed":"","disk_used_pct":41,"cpu_temp_c":52,"throttled":"0x0",
 #     "clock_synced":"yes","ics_parsers":"off|on|outdated|missing",
 #     "message":"..."}
@@ -131,10 +131,10 @@ elif (( running < total )); then
     health="down"; rc=2; message="${running} of ${total} Zeek processes running; not running: ${crashed}"
 fi
 
-line="$(printf '{"ts":"%s","_path":"zeek_health","_sensor":"%s",%s"health":"%s","nodes_running":%d,"nodes_total":%d,"crashed":"%s","disk_used_pct":%d,"cpu_temp_c":%d,"throttled":"%s","clock_synced":"%s","ics_parsers":"%s","message":"%s"}' \
+line="$(printf '{"ts":"%s","_path":"zeek_health","_sensor":"%s",%s"version":"%s","health":"%s","nodes_running":%d,"nodes_total":%d,"crashed":"%s","disk_used_pct":%d,"cpu_temp_c":%d,"throttled":"%s","clock_synced":"%s","ics_parsers":"%s","message":"%s"}' \
     "$(ts)" "$(json_escape "${CFG[ZEEK_SENSOR_NAME]}")" \
     "${CFG[ZEEK_CLIENT]:+\"_client\":\"$(json_escape "${CFG[ZEEK_CLIENT]}")\",}" \
-    "${health}" "${running}" "${total}" "$(json_escape "${crashed}")" "${disk_pct}" "${temp_c}" \
+    "${SENSOR_VERSION}" "${health}" "${running}" "${total}" "$(json_escape "${crashed}")" "${disk_pct}" "${temp_c}" \
     "${throttled}" "${clock}" "${ics}" "$(json_escape "${message}")")"
 
 # Keep the file small: the agent tolerates truncation.

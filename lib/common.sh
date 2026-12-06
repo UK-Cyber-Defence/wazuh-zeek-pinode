@@ -22,6 +22,18 @@ readonly HEALTH_LOG="${ZEEK_PREFIX}/logs/zeek_health.log"
 # and they are installed for the running Zeek.
 readonly ICS_PACKAGES_ZEEK="${ZEEK_PINODE_ETC}/ics-packages.zeek"
 
+# The release this sensor runs: the VERSION file beside lib/ (installed as
+# /opt/zeek-pinode/VERSION, or the repository's own in a source tree).
+_sensor_version() {
+    local v="" f
+    f="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/../VERSION"
+    if [[ -r "${f}" ]]; then IFS= read -r v < "${f}" || true; fi
+    [[ "${v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,24})?$ ]] || v="unknown"
+    printf '%s' "${v}"
+}
+SENSOR_VERSION="$(_sensor_version)"
+readonly SENSOR_VERSION
+
 # Every configuration key, with its default.
 declare -A CONFIG_DEFAULTS=(
     [ZEEK_INTERFACES]=""
@@ -40,6 +52,10 @@ declare -A CONFIG_DEFAULTS=(
     [ZEEK_ICS_REPEAT_MINUTES]="10"
     [ZEEK_ALLOWED_SERVICE_DOMAINS]=""
     [ZEEK_DHCP_SERVERS]=""
+    [ZEEK_DOMAIN_CONTROLLERS]=""
+    [ZEEK_ICS_MASTERS]=""
+    [ZEEK_ICS_ENGINEERING]=""
+    [ZEEK_APPROVED_INBOUND_HOSTS]=""
     [ZEEK_FIRST_SEEN]="yes"
     [ZEEK_FIRST_SEEN_LEARN_DAYS]="7"
     [ZEEK_FIRST_SEEN_FORGET_DAYS]="180"
@@ -224,6 +240,10 @@ valid_addr() {  # $1 = key, $2 = value: one IPv4 or IPv6 address
     fi
 }
 
+valid_addr_or_cidr() {  # $1 = key, $2 = value: an address, or a network in CIDR notation
+    if [[ "$2" == */* ]]; then valid_cidr "$1" "$2"; else valid_addr "$1" "$2"; fi
+}
+
 valid_cidr() {  # $1 = key, $2 = value
     local v=$2
     if [[ "${v}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$ ]]; then
@@ -266,6 +286,12 @@ validate_zeek_config() {
     for i in "${items[@]}"; do valid_domain ZEEK_ALLOWED_SERVICE_DOMAINS "${i}"; done
     split_list "${CFG[ZEEK_DHCP_SERVERS]}" items
     for i in "${items[@]}"; do valid_addr ZEEK_DHCP_SERVERS "${i}"; done
+    local role
+    for role in ZEEK_DOMAIN_CONTROLLERS ZEEK_ICS_MASTERS ZEEK_ICS_ENGINEERING ZEEK_APPROVED_INBOUND_HOSTS; do
+        split_list "${CFG[${role}]}" items
+        (( ${#items[@]} <= 256 )) || die "${role} lists more than 256 entries"
+        for i in "${items[@]}"; do valid_addr_or_cidr "${role}" "${i}"; done
+    done
     valid_yes_no ZEEK_FIRST_SEEN "${CFG[ZEEK_FIRST_SEEN]}"
     _re_check ZEEK_FIRST_SEEN_LEARN_DAYS "${CFG[ZEEK_FIRST_SEEN_LEARN_DAYS]}" '^[0-9]{1,3}$' "use a number of days, 0 or more"
     (( 10#${CFG[ZEEK_FIRST_SEEN_LEARN_DAYS]} <= 365 )) || die "ZEEK_FIRST_SEEN_LEARN_DAYS is longer than a year"
