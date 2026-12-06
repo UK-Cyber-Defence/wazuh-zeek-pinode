@@ -20,7 +20,8 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -x install.sh uninstall.sh lib/common.sh tests/run-tests.sh \
-            tests/ics-install-tests.sh tools/build-ics-bundle.sh tools/changelog-section.sh \
+            tests/ics-install-tests.sh tests/sync-tests.sh tools/build-ics-bundle.sh tools/changelog-section.sh \
+            bin/zeek-pinode-settings \
             bin/zeek-pinode-configure bin/zeek-pinode-health bin/zeek-pinode-nic-tune \
             bin/zeek-pinode-touch-logs bin/wazuh-agent-configure
       # The version must be a version, and must be written up in the changelog.
@@ -31,11 +32,16 @@ jobs:
       - name: python
         run: |
           python3 -m py_compile bin/zeek-pinode-intel-sync bin/zeek-pinode-first-seen \
-            bin/zeek-pinode-ics-install tests/gen-test-pcap.py tests/make-test-bundles.py
+            bin/zeek-pinode-ics-install bin/zeek-pinode-sync tests/gen-test-pcap.py tests/make-test-bundles.py \
+            tests/pulse-mock.py
       # The ICS bundle installer against synthetic bundles: what it must
       # refuse, and that a refusal or a failed install changes nothing.
       - name: ICS bundle installer
         run: tests/ics-install-tests.sh
+      # The agent that reports to Pulse, against a stand-in for Pulse: what
+      # it signs and sends, and what each side must refuse.
+      - name: Pulse synchronisation agent
+        run: tests/sync-tests.sh
 
   # install.sh on a clean Ubuntu 26.04 and Debian 13 (Raspberry Pi OS) system,
   # on arm64 (the Pi's architecture) and amd64, then traffic through Zeek.
