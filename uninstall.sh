@@ -34,9 +34,11 @@ rm -rf /opt/zeek-pinode /opt/zeek/share/zeek/site/ukcd /opt/zeek/share/zeek/site
 rm -rf /opt/zeek/lib/zeek/plugins/packages /opt/zeek/share/zeek/site/packages
 mapfile -t zeek_packages < <(dpkg-query -W -f '${Package}\n' 'zeek-*-core' 'zeekctl-*' 2>/dev/null || true)
 (( ${#zeek_packages[@]} == 0 )) || apt-mark unhold "${zeek_packages[@]}" >/dev/null 2>&1 || true
-# Capture-interface and watchdog settings made by install.sh.
+# Capture-interface, watchdog and automatic-update settings made by
+# install.sh. unattended-upgrades stays installed, with the operating
+# system's own settings.
 rm -f /etc/NetworkManager/conf.d/90-zeek-pinode.conf /etc/systemd/network/05-zeek-pinode-*.network \
-      /etc/systemd/system.conf.d/zeek-pinode-watchdog.conf
+      /etc/systemd/system.conf.d/zeek-pinode-watchdog.conf /etc/apt/apt.conf.d/99zeek-pinode-auto-upgrades
 systemctl daemon-reexec
 
 if (( PURGE )); then

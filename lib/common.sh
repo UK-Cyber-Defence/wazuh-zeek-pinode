@@ -21,6 +21,10 @@ readonly HEALTH_LOG="${ZEEK_PREFIX}/logs/zeek_health.log"
 # Written by zeek-pinode-configure: loads the ICS parsers when ZEEK_ICS=yes
 # and they are installed for the running Zeek.
 readonly ICS_PACKAGES_ZEEK="${ZEEK_PINODE_ETC}/ics-packages.zeek"
+# Written by zeek-pinode-os-updates when OS_AUTO_UPDATES=yes.
+readonly OS_UPDATES_APT_CONF="/etc/apt/apt.conf.d/99zeek-pinode-auto-upgrades"
+# Created by the operating system when an installed update needs a restart.
+readonly REBOOT_REQUIRED_FILE="/run/reboot-required"
 
 # The release this sensor runs: the VERSION file beside lib/ (installed as
 # /opt/zeek-pinode/VERSION, or the repository's own in a source tree).
@@ -74,6 +78,8 @@ declare -A CONFIG_DEFAULTS=(
     [WAZUH_EPS]="500"
     [WAZUH_HOST_MONITORING]="yes"
     [PI_TEMP_WARN_C]="80"
+    [OS_AUTO_UPDATES]="yes"
+    [OS_AUTO_REBOOT]="03:30"
 )
 
 # The Zeek logs shipped by default: what the word "default" in WAZUH_LOGS
@@ -100,6 +106,16 @@ intel_lists() {
     local f="${INTEL_LISTS_FILE}"
     [[ -f "${f}" ]] || f="$(dirname -- "${BASH_SOURCE[0]}")/intel-lists.conf"
     grep -Ev '^[[:space:]]*(#|$)' -- "${f}"
+}
+
+# Automatic operating system updates as they actually are: "on" when the
+# sensor's apt configuration file and unattended-upgrades are both in place.
+os_updates_state() {
+    if [[ -f "${OS_UPDATES_APT_CONF}" ]] && command -v unattended-upgrade >/dev/null; then
+        printf 'on\n'
+    else
+        printf 'off\n'
+    fi
 }
 
 # ------------------------------------------------------------------ logging --
@@ -311,6 +327,8 @@ validate_zeek_config() {
     (( CFG[ZEEK_AF_PACKET_BUFFER_MB] <= 512 )) || die "ZEEK_AF_PACKET_BUFFER_MB is larger than 512, too much for a Raspberry Pi"
     valid_uint PI_TEMP_WARN_C "${CFG[PI_TEMP_WARN_C]}"
     (( CFG[PI_TEMP_WARN_C] >= 50 && CFG[PI_TEMP_WARN_C] <= 85 )) || die "PI_TEMP_WARN_C must be between 50 and 85"
+    valid_yes_no OS_AUTO_UPDATES "${CFG[OS_AUTO_UPDATES]}"
+    _re_check OS_AUTO_REBOOT "${CFG[OS_AUTO_REBOOT]}" '^(no|([01][0-9]|2[0-3]):[0-5][0-9])$' "use a time such as 03:30, or no"
     valid_yes_no ZEEK_NIC_TUNING "${CFG[ZEEK_NIC_TUNING]}"
     valid_yes_no ZEEK_SHIP_REJECTED "${CFG[ZEEK_SHIP_REJECTED]}"
     valid_yes_no ZEEK_INTEL_SYNC "${CFG[ZEEK_INTEL_SYNC]}"

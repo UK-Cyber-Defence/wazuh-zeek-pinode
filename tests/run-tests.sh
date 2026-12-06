@@ -604,6 +604,44 @@ if [[ -n "${ICS_ON}" ]]; then
     fi
 fi
 
+# Automatic operating system updates: set up by install.sh from the default
+# settings, then each setting changed and applied as an operator would. The
+# daily run itself needs systemd and is not exercised here; what is checked
+# is the configuration unattended-upgrades reads, and what the health record
+# says. The tests are strings that os_check evaluates.
+# shellcheck disable=SC2317,SC2329
+osu() { node /opt/zeek-pinode/bin/zeek-pinode-os-updates "$@"; }
+# shellcheck disable=SC2016,SC2317,SC2329
+os_set() { node sh -c 'sed -i "/^OS_AUTO_/d" /etc/zeek-pinode/zeek-pinode.conf; for l in "$@"; do printf "%s\n" "$l" >> /etc/zeek-pinode/zeek-pinode.conf; done' sh "$@"; }
+# shellcheck disable=SC2317,SC2329
+os_health() { node setpriv --reuid=zeek --regid=zeek --init-groups /opt/zeek-pinode/bin/zeek-pinode-health >/dev/null 2>&1; node tail -n 1 /opt/zeek/logs/zeek_health.log; }
+os_check() {   # $1 = description, $2 = a test that must succeed
+    if eval "$2" >/dev/null 2>&1; then printf '  PASS %-16s %s\n' "os-updates" "$1"
+    else printf '  FAIL %-16s %s\n' "os-updates" "$1"; fail=1; fi
+}
+# shellcheck disable=SC2034  # used in the strings os_check evaluates
+readonly OS_CONF=/etc/apt/apt.conf.d/99zeek-pinode-auto-upgrades
+# shellcheck disable=SC2016
+os_check "install.sh set them up, and the health record says so" 'grep -q "automatic updates are on; the sensor restarts at 03:30" "${OUT}/install.log" && grep -qF "\"os_updates\":\"on\",\"reboot_required\":\"no\"" "${OUT}/health.json"'
+# shellcheck disable=SC2016
+os_check "apt is set to install updates daily and restart at 03:30" 'c="$(node apt-config dump)" && grep -qxF "APT::Periodic::Unattended-Upgrade \"1\";" <<< "$c" && grep -qxF "Unattended-Upgrade::Automatic-Reboot \"true\";" <<< "$c" && grep -qxF "Unattended-Upgrade::Automatic-Reboot-Time \"03:30\";" <<< "$c"'
+# shellcheck disable=SC2016
+os_check "unattended-upgrades accepts it, has origins to install from, and excludes Zeek and the agent" 'u="$(node unattended-upgrade --dry-run --debug 2>&1)" && grep -qE "^Allowed origins are: .*(Debian|Ubuntu)" <<< "$u" && grep -qx "Initial blacklist: zeek wazuh-agent" <<< "$u"'
+# shellcheck disable=SC2016
+os_check "apt's own timers were enabled" 'node grep -q "^systemctl enable --now apt-daily.timer apt-daily-upgrade.timer$" /tmp/systemctl.log'
+# shellcheck disable=SC2016
+os_check "a waiting restart is reported, and the sensor stays ok" 'node touch /run/reboot-required && h="$(os_health)" && node rm -f /run/reboot-required && grep -qF "\"reboot_required\":\"yes\"" <<< "$h" && grep -qF "\"health\":\"ok\"" <<< "$h"'
+# shellcheck disable=SC2016
+os_check "OS_AUTO_REBOOT=no stops the restart and keeps the updates" 'os_set OS_AUTO_REBOOT=no && osu && grep -qxF "Unattended-Upgrade::Automatic-Reboot \"false\";" <<< "$(node apt-config dump)" && [[ "$(osu --status)" == on ]]'
+# shellcheck disable=SC2016
+os_check "a time that is not a time is refused and changes nothing" 'os_set OS_AUTO_REBOOT=24:00 && ! osu && node grep -q "Automatic-Reboot \"false\"" "${OS_CONF}"'
+# shellcheck disable=SC2016
+os_check "OS_AUTO_UPDATES=no removes the apt file the sensor wrote, and the sensor stays ok" 'os_set OS_AUTO_UPDATES=no && osu && ! node test -e "${OS_CONF}" && h="$(os_health)" && grep -qF "\"os_updates\":\"off\"" <<< "$h" && grep -qF "\"health\":\"ok\"" <<< "$h"'
+# shellcheck disable=SC2016
+os_check "wanted but not in place is reported as degraded" 'os_set OS_AUTO_UPDATES=yes && h="$(os_health)" && grep -qF "\"health\":\"degraded\"" <<< "$h" && grep -qF "OS_AUTO_UPDATES=yes but automatic updates are not set up" <<< "$h"'
+# shellcheck disable=SC2016
+os_check "applying the settings again puts it back" 'osu && node test -e "${OS_CONF}" && h="$(os_health)" && grep -qF "\"os_updates\":\"on\"" <<< "$h" && grep -qF "\"health\":\"ok\"" <<< "$h"'
+
 # The first-seen command, against the database Zeek is using. The tests are
 # strings that fs_check evaluates, so their expansions are meant to be late.
 # shellcheck disable=SC2317,SC2329

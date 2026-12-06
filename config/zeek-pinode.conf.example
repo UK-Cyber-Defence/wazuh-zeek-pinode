@@ -139,6 +139,20 @@ ZEEK_INTEL_BASE_URL=https://raw.githubusercontent.com/UK-Cyber-Defence/wazuh/mai
 # degraded. The Pi starts to slow itself down at 80 °C (Pi 4 and Pi 5).
 PI_TEMP_WARN_C=80
 
+# ------------------------------------------------ Operating system updates ----
+
+# Install the operating system's security updates automatically, every day.
+# Zeek and the Wazuh agent are never changed this way: they change only when
+# the sensor itself is updated. Set to "no" on a sensor with no route to the
+# operating system's package servers, or one that is patched some other way.
+OS_AUTO_UPDATES=yes
+
+# When an update needs a restart (a new kernel, for example), restart the
+# sensor at this time of day, HH:MM in the sensor's local time. The sensor
+# sees nothing for the minute or so that it takes. "no" never restarts: the
+# sensor's health record then says that a restart is needed.
+OS_AUTO_REBOOT=03:30
+
 # ----------------------------------------------------------- Wazuh agent ----
 
 # Wazuh manager the agent reports to (through the HAProxy load balancers).

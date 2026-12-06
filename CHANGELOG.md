@@ -2,6 +2,19 @@
 
 Every release of the Zeek Pi node is described here. Versions follow [Semantic Versioning](https://semver.org/): while the version carries a `-beta` suffix the sensor is not yet recommended for general deployment, and settings may still change between releases. Each release is a tag on `main` named after the version (`1.0.0-beta.3`); the version a sensor runs is in `/opt/zeek-pinode/VERSION` and in every health record.
 
+## [1.0.0-beta.4] - unreleased
+
+### Added
+
+- **Automatic operating system updates.** Two new settings, `OS_AUTO_UPDATES` (default `yes`) and `OS_AUTO_REBOOT` (default `03:30`). The installer sets up `unattended-upgrades` to install the operating system's security updates every day, and to restart the sensor at the given time when an update needs it. Zeek and the Wazuh agent are excluded by name and are never changed this way. `zeek-pinode-os-updates` applies the two settings after a change.
+- The health record has two new fields: `os_updates` (`on` or `off`) and `reboot_required` (`yes` or `no`). A sensor with `OS_AUTO_UPDATES=yes` on which automatic updates are not in place reports itself as degraded. A waiting restart does not.
+
+### Needs action when updating
+
+- After this update a sensor installs operating system security updates by itself and, when one needs it, restarts at 03:30 local time. To keep updates and never restart, add `OS_AUTO_REBOOT=no` to the configuration before running `install.sh`; to leave the operating system as it is, add `OS_AUTO_UPDATES=no`.
+- Automatic updates need a route from the management interface to the operating system's package servers.
+- On Raspberry Pi OS the kernel and firmware come from Raspberry Pi's own repository and are not covered: update those by hand as before.
+
 ## [1.0.0-beta.3] - 2026-12-06
 
 ### Added

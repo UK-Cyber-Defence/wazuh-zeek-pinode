@@ -200,11 +200,13 @@ The installer:
 1. checks the Pi model, the operating system, memory, storage and network time, and refuses a 32-bit system or a capture interface that carries the default route;
 2. tells NetworkManager or systemd-networkd to leave the capture interface without an address;
 3. adds the Zeek and Wazuh package repositories, each trusted only through a signing key whose fingerprint is fixed in the script, and allows only the Wazuh agent to come from the Wazuh repository;
-4. installs Zeek 9.0 and the Wazuh agent 4.14.11 (held at that version so automatic updates cannot make it newer than the managers);
+4. installs Zeek 9.0 and the Wazuh agent 4.14.11 (held at that version so that no update can make it newer than the managers);
 5. creates the `zeek` user, installs the sensor's scripts in `/opt/zeek-pinode` and its systemd services;
 6. with `ZEEK_ICS=yes`, downloads the bundle of ICS protocol parsers built for the installed Zeek, checks it against the SHA-256 fixed in this repository, installs it and holds Zeek at that version (see [the ICS protocol parsers](#the-ics-protocol-parsers));
-7. checks the configuration, writes the Zeek and agent configuration, and starts Zeek and then the agent;
-8. reports whether the agent has connected to the managers, Zeek's status and the first health result.
+7. checks the configuration and writes the Zeek and agent configuration;
+8. with `OS_AUTO_UPDATES=yes`, which is the default, sets the operating system to install its security updates every day without touching Zeek or the agent, and to restart at `OS_AUTO_REBOOT` when an update needs it (see [day-to-day operation](#10-day-to-day-operation));
+9. starts Zeek and then the agent;
+10. reports whether the agent has connected to the managers, Zeek's status and the first health result.
 
 Every step is logged to `/var/log/zeek-pinode-install.log`. If `eth0` still had an address from before, the installer says so: restart the Pi to release it.
 
@@ -304,13 +306,21 @@ cd ~/wazuh-zeek-pinode && git fetch --tags && git checkout <version> && sudo ./i
 
 While the version carries a `-beta` suffix, settings may still change between releases. Security problems are reported as `SECURITY.md` describes.
 
-**Updating Zeek and the operating system.** Zeek's patch releases in the 9.0 series arrive with the normal updates. Restart Zeek afterwards:
+**Operating system updates.** The sensor keeps its operating system patched by itself. With `OS_AUTO_UPDATES=yes`, which is the default, the installer sets up `unattended-upgrades` to run every day and install what the operating system's own configuration of it allows: on Ubuntu and on Debian that is their security updates. Zeek and the Wazuh agent are excluded by name, so an automatic update never changes either. When an update needs a restart, a new kernel for example, the sensor restarts at the time in `OS_AUTO_REBOOT` (03:30 by default, in the sensor's local time) and sees nothing for the minute or so that takes. With `OS_AUTO_REBOOT=no` it never restarts itself, and the `reboot_required` field of its health record says `yes` until someone restarts it. After changing either setting, apply it:
+
+```bash
+sudo /opt/zeek-pinode/bin/zeek-pinode-os-updates
+```
+
+Three limits are worth knowing. On Raspberry Pi OS the kernel and firmware come from Raspberry Pi's own repository, which the automatic updates do not cover, so those still need `sudo apt update && sudo apt full-upgrade -y` and a restart from time to time; on Ubuntu the kernel is covered. A sensor with no route to the operating system's package servers cannot update itself: set `OS_AUTO_UPDATES=no` and patch it another way. And the automatic updates need `apt-daily.timer` and `apt-daily-upgrade.timer`, which the installer enables.
+
+**Updating Zeek.** Zeek's patch releases in the 9.0 series are not installed automatically, because Zeek has to be restarted afterwards. Install them by hand and restart Zeek:
 
 ```bash
 sudo apt update && sudo apt full-upgrade -y && sudo systemctl restart zeek
 ```
 
-A sensor with `ZEEK_ICS=yes` is the exception: its Zeek packages are held, so the normal updates leave Zeek alone, because the ICS parsers are built for one Zeek version and Zeek does not start with parsers built for another. Zeek moves forward on such a sensor when the sensor itself is updated (`git pull && sudo ./install.sh`) and this repository pins a bundle of parsers for the newer Zeek; until it does, the installer says that it is keeping the current Zeek. The rest of the operating system updates as usual.
+A sensor with `ZEEK_ICS=yes` is the exception: its Zeek packages are held, so this leaves Zeek alone, because the ICS parsers are built for one Zeek version and Zeek does not start with parsers built for another. Zeek moves forward on such a sensor when the sensor itself is updated (`git pull && sudo ./install.sh`) and this repository pins a bundle of parsers for the newer Zeek; until it does, the installer says that it is keeping the current Zeek.
 
 **Upgrading the Wazuh agent.** The agent is held at the version the managers run, because an agent must never be newer than its manager. Once the managers have been upgraded:
 
@@ -351,6 +361,8 @@ All settings live in `/etc/zeek-pinode/zeek-pinode.conf` as `KEY=value` lines. T
 | `ZEEK_INTEL_SYNC` | `yes` | Refresh the threat intelligence daily. |
 | `ZEEK_INTEL_BASE_URL` | the public ruleset's `lists/` | Where the intelligence lists come from. |
 | `PI_TEMP_WARN_C` | `80` | CPU temperature at which the health check reports the sensor as degraded (50 to 85). |
+| `OS_AUTO_UPDATES` | `yes` | Install the operating system's security updates automatically every day. Zeek and the agent are never changed this way. Apply a change with `zeek-pinode-os-updates`. |
+| `OS_AUTO_REBOOT` | `03:30` | When an update needs a restart, restart at this time (`HH:MM`, the sensor's local time). `no` never restarts; the health record then reports that a restart is needed. Apply a change with `zeek-pinode-os-updates`. |
 | `WAZUH_MANAGER` | `xdr.hedsec.cyber-defence.io` | The managers, through the HAProxy load balancers. |
 | `WAZUH_MANAGER_PORT` | `1514` | |
 | `WAZUH_REGISTRATION_SERVER` | `WAZUH_MANAGER` | Enrolment service. |
@@ -446,10 +458,10 @@ The health check writes one line to `/opt/zeek/logs/zeek_health.log` every five 
 | State | When | Wazuh rule |
 |---|---|---|
 | `ok` | Zeek running, the log disk below 90% full, the CPU below `PI_TEMP_WARN_C`, no current under-voltage or throttling, and the clock synchronised | none (not stored) |
-| `degraded` | Any of: the log disk 90% full; the CPU at or above `PI_TEMP_WARN_C`; under-voltage or throttling now; the clock not synchronised; `ZEEK_ICS=yes` but the ICS parsers missing or not the set this release expects | 150118 (level 7) |
+| `degraded` | Any of: the log disk 90% full; the CPU at or above `PI_TEMP_WARN_C`; under-voltage or throttling now; the clock not synchronised; `ZEEK_ICS=yes` but the ICS parsers missing or not the set this release expects; `OS_AUTO_UPDATES=yes` but automatic updates not set up | 150118 (level 7) |
 | `down` | A Zeek process is not running. Zeek is restarted automatically | 150119 (level 10) |
 
-The message says which condition applies, and the `ics_parsers` field is `off`, `on`, `outdated` or `missing`. Under-voltage means the power supply is too weak or its cable too thin: use the official supply. A high temperature means the Pi needs better cooling or more air around it. An unsynchronised clock matters because a Pi without a battery clock starts with the wrong time after a power cut, and every record would carry it; check that the Pi can reach a time server (port 123/udp). The `throttled` field records the firmware's flags, including events since boot (for example `0x50000` means under-voltage and throttling have happened since the last restart but are not happening now).
+The message says which condition applies, and the `ics_parsers` field is `off`, `on`, `outdated` or `missing`. The `os_updates` field is `on` when automatic operating system updates are set up and `off` when they are not, and `reboot_required` is `yes` when an installed update is waiting for a restart; a waiting restart does not make the sensor degraded. Under-voltage means the power supply is too weak or its cable too thin: use the official supply. A high temperature means the Pi needs better cooling or more air around it. An unsynchronised clock matters because a Pi without a battery clock starts with the wrong time after a power cut, and every record would carry it; check that the Pi can reach a time server (port 123/udp). The `throttled` field records the firmware's flags, including events since boot (for example `0x50000` means under-voltage and throttling have happened since the last restart but are not happening now).
 
 Packet loss is reported separately: rule 150115 when Zeek misses 10% or more of packets in a measuring period, and rule 150069 when the capture port sees almost no traffic, which nearly always means the mirror port has stopped delivering it.
 
@@ -467,7 +479,7 @@ The sensor is designed to be safe on a sensitive network.
 
 **Reports to Pulse.** They are sent by an account, `zeek-sync`, that can read Zeek's records and the sensor's settings and change nothing. Each request is signed with an Ed25519 key readable by that account alone, over the method, path, time, a random nonce and the body, so a request cannot be altered or replayed, and Pulse holds only the public key. The sensor verifies Pulse's certificate, follows no redirect, and treats every answer as data: nothing received from Pulse is executed, and this release accepts no configuration from it.
 
-**The Pi itself.** `--firewall` closes every inbound port except SSH from the management network. Use SSH keys only (set in Imager), keep the operating system updated, and keep the Pi physically secure, since anyone holding its storage holds the client's network records.
+**The Pi itself.** `--firewall` closes every inbound port except SSH from the management network. Use SSH keys only (set in Imager), leave `OS_AUTO_UPDATES=yes` so that the operating system's security updates are installed as they are published, and keep the Pi physically secure, since anyone holding its storage holds the client's network records.
 
 ## 15. Troubleshooting
 
@@ -530,7 +542,7 @@ To change a parser's version, change its commit in `lib/ics-packages.conf` (keep
 | Path | Contents |
 |---|---|
 | `install.sh`, `uninstall.sh` | Installer and remover. |
-| `bin/` | `zeek-pinode-configure` (Zeek configuration), `wazuh-agent-configure` (agent configuration), `zeek-pinode-nic-tune`, `zeek-pinode-health`, `zeek-pinode-intel-sync`, `zeek-pinode-first-seen`, `zeek-pinode-ics-install`, `zeek-pinode-sync` (reports to Pulse), `zeek-pinode-settings`, `zeek-pinode-touch-logs`. |
+| `bin/` | `zeek-pinode-configure` (Zeek configuration), `wazuh-agent-configure` (agent configuration), `zeek-pinode-nic-tune`, `zeek-pinode-health`, `zeek-pinode-intel-sync`, `zeek-pinode-first-seen`, `zeek-pinode-ics-install`, `zeek-pinode-sync` (reports to Pulse), `zeek-pinode-settings`, `zeek-pinode-os-updates` (automatic operating system updates), `zeek-pinode-touch-logs`. |
 | `lib/` | Shared shell functions, configuration parsing and checking; the threat intelligence list table; the ICS parsers' commits (`ics-packages.conf`) and the bundles a sensor may install (`ics-bundles.conf`); the settings Pulse may hold (`managed-settings.conf`). |
 | `tools/` | `build-ics-bundle.sh`, which the `ics-bundles` workflow runs to build the ICS parser bundles. Never run it on a sensor. |
 | `zeek/site/` | Site policy and the UK Cyber Defence Zeek scripts (shared with the server node). |
