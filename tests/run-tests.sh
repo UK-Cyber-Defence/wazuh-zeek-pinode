@@ -43,6 +43,11 @@
 #  its SHA-256 is read from the .sha256 file beside it). It then also checks
 #  that Zeek loaded the parsers, that the Modbus and DNP3 records now come
 #  from them, and that the health record says the parsers are on.
+#
+#  ICS_PINNED=yes does the same with the bundle the repository pins for the
+#  test sensor (lib/ics-bundles.conf): install.sh downloads it, as it does on
+#  a real sensor. If no bundle is pinned for the Zeek version the sensor
+#  gets, the test stops with exit status 77 and tests nothing.
 # =============================================================================
 
 set -Eeuo pipefail
@@ -85,6 +90,10 @@ if [[ -n "${ICS_BUNDLE}" ]]; then
     [[ "${ICS_SHA}" =~ ^[0-9a-f]{64}$ ]] || { echo "ICS_BUNDLE: ${ICS_BUNDLE}.sha256 holds no SHA-256" >&2; exit 2; }
     ICS_ARGS="--ics-bundle /root/ics-bundle.tar.gz --ics-sha256 ${ICS_SHA}"
 fi
+ICS_PINNED="${ICS_PINNED:-}"
+[[ -z "${ICS_PINNED}" || ( "${ICS_PINNED}" == yes && -z "${ICS_BUNDLE}" ) ]] || { echo "ICS_PINNED is yes or unset, and not used with ICS_BUNDLE" >&2; exit 2; }
+# The ICS parsers are part of this run.
+ICS_ON="${ICS_BUNDLE:+yes}${ICS_PINNED:+yes}"
 
 log() { printf '%s [run-tests] %s\n' "$(date -u '+%H:%M:%SZ')" "$*" >&2; }
 node() { docker exec -i "${NODE}" "$@"; }
@@ -181,7 +190,8 @@ if [[ -n "${ICS_BUNDLE}" ]]; then
     docker cp "${ICS_BUNDLE}" "${NODE}:/root/ics-bundle.tar.gz"
     log "ZEEK_ICS=yes with the parsers from $(basename "${ICS_BUNDLE}")"
 fi
-node bash -s "${PASS}" "${ICS_BUNDLE:+yes}" <<'EOS'
+[[ -z "${ICS_PINNED}" ]] || log "ZEEK_ICS=yes with the bundle pinned in lib/ics-bundles.conf"
+node bash -s "${PASS}" "${ICS_ON}" <<'EOS'
 set -euo pipefail
 cat > /etc/zeek-pinode/zeek-pinode.conf <<EOF
 ZEEK_ICS=${2:-no}
@@ -206,7 +216,14 @@ EOS
 node bash -c "cd /root/src/$(basename "${ROOT}") && ./install.sh --no-start ${ICS_ARGS}" > "${OUT}/install.log" 2>&1 ||
     { tail -n 30 "${OUT}/install.log" >&2; log "FAIL: install.sh"; exit 1; }
 log "install.sh completed ($(grep -c '\[install\]' "${OUT}/install.log") steps logged)"
-if [[ -n "${ICS_BUNDLE}" ]]; then
+if [[ -n "${ICS_PINNED}" ]]; then
+    zeek_version="$(node /opt/zeek/bin/zeek --version | sed -n 's/.*version \([0-9][0-9.]*[0-9]\).*/\1/p')"
+    if ! node /opt/zeek-pinode/bin/zeek-pinode-ics-install --has-bundle "${zeek_version}"; then
+        log "SKIPPED: no ICS bundle is pinned for Zeek ${zeek_version} on ${IMAGE} ($(node uname -m)); nothing was tested"
+        exit 77
+    fi
+fi
+if [[ -n "${ICS_ON}" ]]; then
     node /opt/zeek-pinode/bin/zeek-pinode-ics-install --check ||
         { grep -i 'ics' "${OUT}/install.log" | tail -n 20 >&2; log "FAIL: install.sh did not install the ICS parsers"; exit 1; }
     node bash -c 'apt-mark showhold | grep -q "^zeek-.*-core$"' || { log "FAIL: Zeek is not held at the parsers' version"; exit 1; }
@@ -266,7 +283,7 @@ if (( NO_MANAGER )); then
     # is checked, and that the parsers' own logs were written.
     MODBUS_LISTEN_ONLY='"ics_detail":"Force Listen Only Mode"'
     DNP3_OPERATE='"ics_detail":"CROB index 3 Latch On"'
-    if [[ -n "${ICS_BUNDLE}" ]]; then
+    if [[ -n "${ICS_ON}" ]]; then
         MODBUS_LISTEN_ONLY='"ics_operation":"DIAGNOSTICS"'
         DNP3_OPERATE='"ics_operation":"DIRECT_OPERATE"'
     fi
@@ -326,7 +343,7 @@ if (( NO_MANAGER )); then
         notice.log '"note":"UKCD::New_ICS_Peer"' "first sighting: new industrial peer"
         notice.log '"note":"UKCD::New_ICS_Operation"' "first sighting: new industrial operation"
     )
-    if [[ -n "${ICS_BUNDLE}" ]]; then
+    if [[ -n "${ICS_ON}" ]]; then
         EXPECTED+=(
             modbus_detailed.log '"func":"WRITE_SINGLE_REGISTER"' "ICS parsers: Modbus detail log written"
             dnp3_control.log '"function_code":"DIRECT_OPERATE"' "ICS parsers: DNP3 control log written"
@@ -449,13 +466,13 @@ fi
 
 node tail -n 1 /opt/zeek/logs/zeek_health.log > "${OUT}/health.json"
 log "health line: $(cat "${OUT}/health.json")"
-ics_want="off"; [[ -n "${ICS_BUNDLE}" ]] && ics_want="on"
+ics_want="off"; [[ -n "${ICS_ON}" ]] && ics_want="on"
 if grep -qF "\"ics_parsers\":\"${ics_want}\"" "${OUT}/health.json"; then
     printf '  PASS %-16s %s\n' "health" "ICS parsers reported as ${ics_want}"
 else
     printf '  FAIL %-16s %s\n' "health" "ICS parsers reported as ${ics_want}"; fail=1
 fi
-if [[ -n "${ICS_BUNDLE}" ]]; then
+if [[ -n "${ICS_ON}" ]]; then
     # Zeek itself, as it runs, has the parsers' analysers and wrote no errors about them.
     if node sh -c 'grep -q "@load packages" /opt/zeek/etc/zeek-pinode/ics-packages.zeek && ls /opt/zeek/logs/current/ | grep -Eq "^(modbus_detailed|dnp3_control)\.log$"'; then
         printf '  PASS %-16s %s\n' "ics-parsers" "Zeek loaded the parsers and wrote their logs"

@@ -8,6 +8,8 @@ name: ics-bundles
 #                  changes; nothing is published
 #   weekly         the same, against the Zeek package current that day, and
 #                  warns when that Zeek version has no pinned bundle yet
+#   every run      also downloads each pinned bundle and checks its SHA-256,
+#                  and installs a test sensor from the pinned bundle
 #   by hand        the same; with "publish" ticked, on main only, the tested
 #                  bundles are attached to a new GitHub Release
 #
@@ -145,6 +147,54 @@ jobs:
             n=$((n + 1))
           done < lib/ics-bundles.conf
           echo "$n pinned bundle(s) checked"
+
+  # A clean sensor with ZEEK_ICS=yes and nothing else given: install.sh must
+  # download the bundle pinned for the current Zeek, check it and install it,
+  # and the end-to-end test must pass with the parsers loaded. When no bundle
+  # is pinned for the current Zeek the job warns and tests nothing.
+  pinned-install:
+    needs: pinned
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-latest]
+        os: [ubuntu, debian]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check out the Wazuh ruleset
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: UK-Cyber-Defence/wazuh
+          path: wazuh-ruleset
+          persist-credentials: false
+      - name: Install test tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q tcpreplay python3-scapy iproute2
+      - name: Install with the pinned bundle, replay and check
+        run: |
+          set -uo pipefail
+          rc=0
+          sudo env ICS_PINNED=yes tests/run-tests.sh "$GITHUB_WORKSPACE/wazuh-ruleset" ${{ matrix.os }} ${{ matrix.runner == 'ubuntu-24.04-arm' && '--no-manager' || '' }} || rc=$?
+          if [ "$rc" -eq 77 ]; then
+            echo "::warning::No ICS parser bundle is pinned for the current Zeek on ${{ matrix.os }} (${{ matrix.runner }}): the pinned installation was not tested."
+            exit 0
+          fi
+          exit "$rc"
+      - name: Keep the test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pinned-results-${{ matrix.runner }}-${{ matrix.os }}
+          path: |
+            tests/out/alerts.json
+            tests/out/install.log
+            tests/out/health.json
+          if-no-files-found: ignore
 
   publish:
     needs: bundle
