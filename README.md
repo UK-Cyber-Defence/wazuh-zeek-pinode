@@ -296,10 +296,10 @@ The report holds the sensor's health record, the versions of the sensor, Zeek an
 
 The Pulse module that receives these reports is being built to the same specification; until it is in service there is nothing to enrol with, and a sensor that is not enrolled sends nothing. If Pulse cannot be reached, or revokes the sensor, the sensor carries on monitoring exactly as before; only what Pulse shows is affected. `sudo /opt/zeek-pinode/bin/zeek-pinode-sync status` says whether the sensor is enrolled and how the last report went.
 
-**Releases.** Each release is a tag on `main` (`v1.0.0-beta.2`, for example) and a GitHub Release, and `CHANGELOG.md` says what changed in it and what needs doing when updating. Install a release, not whatever `main` holds that day: after cloning, run `git checkout v<version>` with the latest version from the [releases page](https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode/releases). The version a sensor runs is in `/opt/zeek-pinode/VERSION` and in the `version` field of every health record, so it can be read on the managers. To update a sensor, read the new release's notes and then:
+**Releases.** Each release is a tag on `main` named after the version (`1.0.0-beta.3`, for example) and a GitHub Release, and `CHANGELOG.md` says what changed in it and what needs doing when updating. Install a release, not whatever `main` holds that day: after cloning, run `git checkout <version>` with the latest version from the [releases page](https://github.com/UK-Cyber-Defence/wazuh-zeek-pinode/releases). The version a sensor runs is in `/opt/zeek-pinode/VERSION` and in the `version` field of every health record, so it can be read on the managers. To update a sensor, read the new release's notes and then:
 
 ```bash
-cd ~/wazuh-zeek-pinode && git fetch --tags && git checkout v<version> && sudo ./install.sh
+cd ~/wazuh-zeek-pinode && git fetch --tags && git checkout <version> && sudo ./install.sh
 ```
 
 While the version carries a `-beta` suffix, settings may still change between releases. Security problems are reported as `SECURITY.md` describes.
