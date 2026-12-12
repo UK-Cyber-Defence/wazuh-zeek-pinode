@@ -471,6 +471,8 @@ The sensor is designed to be safe on a sensitive network.
 
 **Zeek and the capture port.** Zeek never runs as root. It runs as the `zeek` user with only the two Linux capabilities that packet capture needs, inside a systemd sandbox: read-only system, private temporary files, no device access, no new privileges, and only the network families it uses. All Zeek's own ports (cluster communication and metrics) listen on the Pi's loopback interface only. The capture port takes no address, answers no ARP, and has IPv6 disabled, so nothing on the watched network can talk to the sensor.
 
+Zeek's own ports, the one `zeekctl` controls it through and those its processes use between themselves, are bound to the loopback address, so Zeek accepts no connection from the network. The end-to-end test fails if one of them listens anywhere else.
+
 **The Wazuh agent.** It refuses remote commands and has active response disabled, so nothing on the Pi can be run from a manager. The enrolment password is readable by root alone and never appears in the configuration or the logs; set `WAZUH_MANAGER_CA_FILE` to make the agent verify the manager's certificate before enrolling.
 
 **Packages and configuration.** Package repositories are trusted only through signing keys whose fingerprints are fixed in the installer, and only the Wazuh agent may come from the Wazuh repository. The configuration file is read, never executed, and refused if anyone but root can change it. The Zeek digest salt is random for each sensor, and Zeek's notice emails are disabled. The threat intelligence is downloaded over HTTPS with the certificate verified, and every entry is checked before Zeek sees it.
