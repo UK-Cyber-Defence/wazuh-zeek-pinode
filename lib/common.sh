@@ -66,7 +66,7 @@ declare -A CONFIG_DEFAULTS=(
     [ZEEK_OT_NETS]=""
     [ZEEK_INTEL_SYNC]="yes"
     [ZEEK_INTEL_BASE_URL]="https://raw.githubusercontent.com/UK-Cyber-Defence/wazuh/main/lists"
-    [WAZUH_MANAGER]="xdr.hedsec.cyber-defence.io"
+    [WAZUH_MANAGER]=""
     [WAZUH_MANAGER_PORT]="1514"
     [WAZUH_REGISTRATION_SERVER]=""
     [WAZUH_REGISTRATION_PORT]="1515"
@@ -341,6 +341,7 @@ validate_zeek_config() {
 validate_wazuh_config() {
     local -a items
     local i
+    [[ -n "${CFG[WAZUH_MANAGER]}" ]] || die "WAZUH_MANAGER is not set: name the Wazuh manager this sensor reports to"
     valid_host WAZUH_MANAGER "${CFG[WAZUH_MANAGER]}"
     valid_host WAZUH_REGISTRATION_SERVER "${CFG[WAZUH_REGISTRATION_SERVER]}"
     valid_port WAZUH_MANAGER_PORT "${CFG[WAZUH_MANAGER_PORT]}"
