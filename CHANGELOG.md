@@ -4,6 +4,11 @@ Every release of the Zeek Pi node is described here. Versions follow [Semantic V
 
 ## [1.0.0-beta.4] - unreleased
 
+### Security
+
+- **Zeek's control port no longer listens on every address.** With one capture interface and one worker, which is the default, Zeek runs standalone and listened for control connections on `27762/tcp` on every address of the Pi, with no authentication. Zeek's control interface accepts requests to stop Zeek and to read its settings. A sensor installed with `--firewall` was shielded by the firewall; one installed without it was not. Zeek's own ports are now bound to the loopback address, and the end-to-end test fails if any is not.
+- **The check of downloaded signing keys accepted a file carrying a second key.** The installer and the ICS bundle build compared the first fingerprint in the key file with the pinned one and then trusted the whole file, so the genuine key followed by another key passed and both were trusted. `tools/pinned-key.sh` now refuses any file that does not hold exactly the one pinned key, and writes a keyring holding that key alone. `tests/key-tests.sh` tests it.
+
 ### Added
 
 - **Automatic operating system updates.** Two new settings, `OS_AUTO_UPDATES` (default `yes`) and `OS_AUTO_REBOOT` (default `03:30`). The installer sets up `unattended-upgrades` to install the operating system's security updates every day, and to restart the sensor at the given time when an update needs it. Zeek and the Wazuh agent are excluded by name and are never changed this way. `zeek-pinode-os-updates` applies the two settings after a change.
@@ -11,6 +16,7 @@ Every release of the Zeek Pi node is described here. Versions follow [Semantic V
 
 ### Needs action when updating
 
+- Update every Pi sensor that was installed without `--firewall`: run `git pull && sudo ./install.sh`, which restarts Zeek with its ports on the loopback address. Until then, block `27762/tcp` to the sensor.
 - After this update a sensor installs operating system security updates by itself and, when one needs it, restarts at 03:30 local time. To keep updates and never restart, add `OS_AUTO_REBOOT=no` to the configuration before running `install.sh`; to leave the operating system as it is, add `OS_AUTO_UPDATES=no`.
 - Automatic updates need a route from the management interface to the operating system's package servers.
 - On Raspberry Pi OS the kernel and firmware come from Raspberry Pi's own repository and are not covered: update those by hand as before.

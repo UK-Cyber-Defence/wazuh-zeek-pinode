@@ -83,9 +83,8 @@ apt-get update -q
 apt-get install -y -q --no-install-recommends ca-certificates curl gpg
 key_dir="$(mktemp -d)"
 curl -fsS --proto '=https' --tlsv1.2 --max-time 60 -o "${key_dir}/key.asc" "${ZEEK_REPO}/Release.key"
-fpr="$(gpg --batch --show-keys --with-colons "${key_dir}/key.asc" | awk -F: '$1 == "fpr" {print $10; exit}')"
-[[ "${fpr}" == "${ZEEK_KEY_FINGERPRINT}" ]] || die "Zeek repository key fingerprint mismatch: ${fpr}"
-gpg --batch --yes --dearmor -o /usr/share/keyrings/zeek.gpg "${key_dir}/key.asc"
+"${SRC_DIR}/tools/pinned-key.sh" "${key_dir}/key.asc" "${ZEEK_KEY_FINGERPRINT}" /usr/share/keyrings/zeek.gpg ||
+    die "the Zeek repository's signing key was refused"
 rm -rf -- "${key_dir}"
 printf 'deb [signed-by=/usr/share/keyrings/zeek.gpg] %s/ /\n' "${ZEEK_REPO}" > /etc/apt/sources.list.d/zeek.list
 apt-get update -q

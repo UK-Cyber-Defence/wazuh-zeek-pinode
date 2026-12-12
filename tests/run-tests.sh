@@ -604,6 +604,19 @@ if [[ -n "${ICS_ON}" ]]; then
     fi
 fi
 
+# Zeek's own ports (its control port and, in a cluster, the ports its
+# processes use between themselves) must be on the loopback address only.
+# They are found by number, 27750 to 27799 and the metrics ports 9990 to
+# 9999, because a container may not ask which process owns a socket.
+zeek_listeners="$(node ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -E ':(277[5-9][0-9]|999[0-9])$' || true)"
+if [[ -n "${zeek_listeners}" ]] && ! grep -qv -E '^(127\.0\.0\.1|\[::1\]):' <<< "${zeek_listeners}"; then
+    printf '  PASS %-16s %s\n' "listening" "Zeek listens on the loopback address only ($(wc -l <<< "${zeek_listeners}") ports)"
+else
+    printf '  FAIL %-16s %s\n' "listening" "Zeek listens beyond the loopback address, or its ports could not be listed:"
+    printf '       %s\n' "${zeek_listeners:-(none found)}" | sort -u
+    fail=1
+fi
+
 # Automatic operating system updates: set up by install.sh from the default
 # settings, then each setting changed and applied as an operator would. The
 # daily run itself needs systemd and is not exercised here; what is checked
